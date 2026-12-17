@@ -275,7 +275,38 @@ impl GraphicsState {
                 !(p.image_id == placement.image_id && p.placement_id == placement.placement_id)
             });
         }
+        Self::trace_placement(&placement);
         self.placements.push(placement);
+    }
+
+    // ponytail: temporary client debugging (KITTY_GRAPHICS_LOG); remove after diagnosis.
+    fn trace(cmd: &GraphicsCommand, cursor: Point) {
+        let Some(path) = std::env::var_os("KITTY_GRAPHICS_LOG") else { return };
+        use std::io::Write;
+        let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+            return;
+        };
+        let _ = writeln!(
+            f,
+            "cmd a={:?} i={} p={} c={} r={} x={} y={} w={} h={} z={} C={} U={} m={} q={} payload={}B cursor={:?}",
+            cmd.action, cmd.id, cmd.placement_id, cmd.columns, cmd.lines, cmd.x_offset,
+            cmd.y_offset, cmd.src_width, cmd.src_height, cmd.z_index, cmd.cursor_movement,
+            cmd.unicode_placement, cmd.more, cmd.quiet, cmd.payload.len(), cursor
+        );
+    }
+
+    fn trace_placement(p: &ImagePlacement) {
+        let Some(path) = std::env::var_os("KITTY_GRAPHICS_LOG") else { return };
+        use std::io::Write;
+        let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+            return;
+        };
+        let _ = writeln!(
+            f,
+            "placement img={} p={} line={} col={} cols={} lines={} z={} src=({},{},{},{})",
+            p.image_id, p.placement_id, p.line.0, p.column.0, p.columns, p.lines, p.z_index,
+            p.src_x, p.src_y, p.src_w, p.src_h
+        );
     }
 
     /// Process a parsed command. Returns an optional PTY response string.
@@ -286,6 +317,9 @@ impl GraphicsState {
         cell_width: f32,
         cell_height: f32,
     ) -> (Option<String>, Option<(usize, usize, bool)>) {
+        // ponytail: temporary client debugging; remove once opencode placement issues are solved.
+        Self::trace(&cmd, cursor);
+
         // Handle chunking
         if cmd.more {
             if let Some(buf) = &mut self.chunk_buffer {

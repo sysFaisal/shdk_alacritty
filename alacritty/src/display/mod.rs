@@ -818,6 +818,36 @@ impl Display {
 
         let graphics = terminal.graphics.clone();
 
+        // Kitty z-order: placements with z < 0 must be visible above cell backgrounds
+        // but below text. Since the image UnderText pass runs before the grid bg pass,
+        // cells covered by such placements get their background suppressed here.
+        let under_text_rects: Vec<(i32, i32, i32, i32)> = graphics
+            .placements()
+            .iter()
+            .filter(|p| p.z_index < 0)
+            .filter(|p| {
+                let vp_line = p.line.0 + display_offset as i32;
+                vp_line + p.lines as i32 > 0
+                    && (vp_line as usize) < size_info.screen_lines()
+            })
+            .map(|p| (p.line.0 + display_offset as i32, p.column.0 as i32, p.lines as i32, p.columns as i32))
+            .collect();
+        if !under_text_rects.is_empty() {
+            let cursor_viewport = term::point_to_viewport(display_offset, cursor_point);
+            for cell in &mut grid_cells {
+                if Some(cell.point) == cursor_viewport {
+                    continue;
+                }
+                for &(line, col, lines, cols) in &under_text_rects {
+                    let (cl, cc) = (cell.point.line as i32, cell.point.column.0 as i32);
+                    if cl >= line && cl < line + lines && cc >= col && cc < col + cols {
+                        cell.bg_alpha = 0.0;
+                        break;
+                    }
+                }
+            }
+        }
+
         // Drop terminal as early as possible to free lock.
         drop(terminal);
 
