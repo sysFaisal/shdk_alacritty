@@ -319,6 +319,17 @@ impl GraphicsState {
     ) -> (Option<String>, Option<(usize, usize, bool)>) {
         // ponytail: temporary client debugging; remove once opencode placement issues are solved.
         Self::trace(&cmd, cursor);
+        {
+            // cell metrics go to the same log for geometry debugging
+            if let Some(path) = std::env::var_os("KITTY_GRAPHICS_LOG") {
+                use std::io::Write;
+                if let Ok(mut f) =
+                    std::fs::OpenOptions::new().create(true).append(true).open(path)
+                {
+                    let _ = writeln!(f, "metrics cell={}x{}", cell_width, cell_height);
+                }
+            }
+        }
 
         // Handle chunking
         if cmd.more {
