@@ -534,10 +534,26 @@ struct ImageRenderer {
     vao: gl::types::GLuint,
     vbo: gl::types::GLuint,
     textures: HashMap<u32, (gl::types::GLuint, u64)>,
-    batch_buffers: HashMap<gl::types::GLuint, Vec<f32>>,
+    // Insertion-ordered so cross-texture draw order follows z_index.
+    batch_buffers: Vec<(gl::types::GLuint, Vec<f32>)>,
 }
 
 impl ImageRenderer {
+    /// Insertion-ordered batch slot for a texture: entries are pushed in the
+    /// order first used, which after z-sorting placements equals z order.
+    fn batch_buffer_for(
+        buffers: &mut Vec<(gl::types::GLuint, Vec<f32>)>,
+        tex: gl::types::GLuint,
+    ) -> &mut Vec<f32> {
+        if let Some(pos) = buffers.iter().position(|&(t, _)| t == tex) {
+            &mut buffers[pos].1
+        } else {
+            buffers.push((tex, Vec::new()));
+            let idx = buffers.len() - 1;
+            &mut buffers[idx].1
+        }
+    }
+
     fn new(version: ShaderVersion) -> Result<Self, ShaderError> {
         let program = ShaderProgram::new(version, None, IMAGE_SHADER_V, IMAGE_SHADER_F)?;
         let (mut vao, mut vbo) = (0, 0);
@@ -575,7 +591,7 @@ impl ImageRenderer {
             vao,
             vbo,
             textures: HashMap::new(),
-            batch_buffers: HashMap::new(),
+            batch_buffers: Vec::new(),
         })
     }
 
@@ -697,12 +713,13 @@ impl ImageRenderer {
             }
 
             // 3. Clear batch buffers
-            for buf in self.batch_buffers.values_mut() {
-                buf.clear();
-            }
+            self.batch_buffers.clear();
 
-            // 4. Batch direct placements
-            for placement in graphics.placements() {
+            // 4. Batch direct placements (sorted by z so higher z quads draw
+            // on top even across different textures)
+            let mut placements: Vec<_> = graphics.placements().iter().collect();
+            placements.sort_by_key(|p| p.z_index);
+            for placement in placements {
                 let matches_z = match z_pass {
                     ImageZPass::UnderText => placement.z_index < 0,
                     ImageZPass::OverText => placement.z_index >= 0,
@@ -747,7 +764,7 @@ impl ImageRenderer {
                 let u1 = (placement.src_x + src_w) as f32 / img.width.max(1) as f32;
                 let v1 = (placement.src_y + src_h) as f32 / img.height.max(1) as f32;
 
-                let buf = self.batch_buffers.entry(tex).or_default();
+                let buf = ImageRenderer::batch_buffer_for(&mut self.batch_buffers, tex);
                 append_quad(buf, left_ndc, top_ndc, right_ndc, bottom_ndc, u0, v0, u1, v1);
             }
 
@@ -776,7 +793,7 @@ impl ImageRenderer {
                     let top_ndc = 1.0 - (y / size_info.height()) * 2.0;
                     let bottom_ndc = 1.0 - ((y + h) / size_info.height()) * 2.0;
 
-                    let buf = self.batch_buffers.entry(tex).or_default();
+                    let buf = ImageRenderer::batch_buffer_for(&mut self.batch_buffers, tex);
                     append_quad(buf, left_ndc, top_ndc, right_ndc, bottom_ndc, u0, v0, u1, v1);
                 }
             }
@@ -789,11 +806,11 @@ impl ImageRenderer {
             gl::BindVertexArray(self.vao);
             gl::BindBuffer(gl::ARRAY_BUFFER, self.vbo);
 
-            for (&tex, vertices) in &self.batch_buffers {
+            for (tex, vertices) in &self.batch_buffers {
                 if vertices.is_empty() {
                     continue;
                 }
-                gl::BindTexture(gl::TEXTURE_2D, tex);
+                gl::BindTexture(gl::TEXTURE_2D, *tex);
                 gl::BufferData(
                     gl::ARRAY_BUFFER,
                     (vertices.len() * std::mem::size_of::<f32>()) as isize,
