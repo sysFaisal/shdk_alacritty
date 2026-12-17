@@ -111,12 +111,13 @@ impl GraphicsCommand {
                 match key {
                     "a" => {
                         cmd.action = match val {
-                            "t" | "T" => Some(Action::TransmitAndDisplay),
+                            // Kitty: lowercase `t` only transmits; `T` also displays it.
+                            "t" => Some(Action::Transmit),
+                            "T" => Some(Action::TransmitAndDisplay),
                             "q" => Some(Action::Query),
                             "p" => Some(Action::Put),
                             "d" => Some(Action::Delete),
-                            "f" => Some(Action::Transmit),
-                            _ => Some(Action::TransmitAndDisplay),
+                            _ => Some(Action::Transmit),
                         };
                     },
                     "d" => {
@@ -250,6 +251,33 @@ impl GraphicsState {
         self.placements.retain(|p| p.line.0 > -50000);
     }
 
+    /// Remove placements of `image_id`, or only the one with `placement_id` when nonzero.
+    fn drop_placements(&mut self, image_id: u32, placement_id: u32) {
+        self.placements.retain(|p| {
+            !(p.image_id == image_id && (placement_id == 0 || p.placement_id == placement_id))
+        });
+        if placement_id == 0 {
+            self.virtual_placements.remove(&image_id);
+        }
+    }
+
+    fn free_image(&mut self, image_id: u32) {
+        if let Some(removed) = self.images.remove(&image_id) {
+            self.total_pixels_bytes = self.total_pixels_bytes.saturating_sub(removed.pixels.len());
+        }
+        self.virtual_placements.remove(&image_id);
+    }
+
+    /// A new placement replaces the one with the same (image id, placement id), per kitty.
+    fn push_placement(&mut self, placement: ImagePlacement) {
+        if placement.placement_id != 0 {
+            self.placements.retain(|p| {
+                !(p.image_id == placement.image_id && p.placement_id == placement.placement_id)
+            });
+        }
+        self.placements.push(placement);
+    }
+
     /// Process a parsed command. Returns an optional PTY response string.
     pub fn process_command(
         &mut self,
@@ -276,7 +304,7 @@ impl GraphicsState {
             cmd
         };
 
-        let action = full_cmd.action.unwrap_or(Action::TransmitAndDisplay);
+        let action = full_cmd.action.unwrap_or(Action::Transmit);
 
         match action {
             Action::Query => {
@@ -285,38 +313,35 @@ impl GraphicsState {
                 (Some(response), None)
             },
             Action::Delete => {
+                // Kitty keeps the image data on a lowercase selector so the client can
+                // re-place it; only the uppercase form frees the pixels. Clients such as
+                // OpenTUI delete each placement with `d=i,i=N,p=P` on every relayout.
+                let keep_data = full_cmd.delete_action.is_some_and(|d| d.is_ascii_lowercase());
                 if let Some(d) = full_cmd.delete_action {
                     match d {
                         'a' | 'A' => {
-                            self.images.clear();
                             self.placements.clear();
-                            self.virtual_placements.clear();
-                            self.total_pixels_bytes = 0;
+                            if !keep_data {
+                                self.images.clear();
+                                self.placements.clear();
+                                self.virtual_placements.clear();
+                                self.total_pixels_bytes = 0;
+                            }
                         },
                         'i' | 'I' if full_cmd.id > 0 => {
-                            if let Some(removed) = self.images.remove(&full_cmd.id) {
-                                self.total_pixels_bytes =
-                                    self.total_pixels_bytes.saturating_sub(removed.pixels.len());
+                            self.drop_placements(full_cmd.id, full_cmd.placement_id);
+                            if !keep_data {
+                                self.free_image(full_cmd.id);
                             }
-                            self.placements.retain(|p| p.image_id != full_cmd.id);
-                            self.virtual_placements.remove(&full_cmd.id);
                         },
                         'p' | 'P' if full_cmd.id > 0 => {
-                            self.placements.retain(|p| {
-                                !(p.image_id == full_cmd.id
-                                    && (full_cmd.placement_id == 0
-                                        || p.placement_id == full_cmd.placement_id))
-                            });
+                            self.drop_placements(full_cmd.id, full_cmd.placement_id);
                         },
                         _ => {},
                     }
                 } else if full_cmd.id > 0 {
-                    if let Some(removed) = self.images.remove(&full_cmd.id) {
-                        self.total_pixels_bytes =
-                            self.total_pixels_bytes.saturating_sub(removed.pixels.len());
-                    }
-                    self.placements.retain(|p| p.image_id != full_cmd.id);
-                    self.virtual_placements.remove(&full_cmd.id);
+                    self.drop_placements(full_cmd.id, 0);
+                    self.free_image(full_cmd.id);
                 } else {
                     self.images.clear();
                     self.placements.clear();
@@ -352,7 +377,7 @@ impl GraphicsState {
                             VirtualPlacement { columns: cols, lines },
                         );
                     } else {
-                        self.placements.push(ImagePlacement {
+                        self.push_placement(ImagePlacement {
                             image_id: id,
                             placement_id: full_cmd.placement_id,
                             line: cursor.line,
@@ -471,7 +496,7 @@ impl GraphicsState {
                         );
                         None // Don't move cursor for U=1
                     } else {
-                        self.placements.push(ImagePlacement {
+                        self.push_placement(ImagePlacement {
                             image_id,
                             placement_id: full_cmd.placement_id,
                             line: cursor.line,
@@ -920,6 +945,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_delete_lowercase_keeps_image_data() {
+        // OpenTUI/opencode places an image once, then deletes the placement with
+        // `d=i,i=N,p=P` on every relayout before placing it again. A lowercase selector
+        // must keep the pixel data or the later `a=p` fails with ENOENT.
+        let mut state = GraphicsState::new();
+        let transmit = GraphicsCommand::parse(b"a=t,f=32,s=1,v=1,i=1,q=2;AAAAAA==").unwrap();
+        state.process_command(transmit, Point::default(), 10.0, 20.0);
+
+        let place = GraphicsCommand::parse(b"a=p,i=1,p=7,c=2,r=1,q=2").unwrap();
+        state.process_command(place, Point::default(), 10.0, 20.0);
+        assert_eq!(state.placements().len(), 1);
+
+        let delete = GraphicsCommand::parse(b"a=d,d=i,i=1,p=7,q=2").unwrap();
+        state.process_command(delete, Point::default(), 10.0, 20.0);
+        assert!(state.images().contains_key(&1), "d=i must keep the image data");
+        assert_eq!(state.placements().len(), 0);
+
+        let replace = GraphicsCommand::parse(b"a=p,i=1,p=7,c=2,r=1,q=2").unwrap();
+        state.process_command(replace, Point::default(), 10.0, 20.0);
+        assert_eq!(state.placements().len(), 1, "a=p after d=i must place again");
+
+        let free = GraphicsCommand::parse(b"a=d,d=I,i=1,q=2").unwrap();
+        state.process_command(free, Point::default(), 10.0, 20.0);
+        assert!(!state.images().contains_key(&1), "d=I must free the image");
+        assert_eq!(state.placements().len(), 0);
+    }
+
+    #[test]
+    fn test_same_placement_id_replaces() {
+        let mut state = GraphicsState::new();
+        let transmit = GraphicsCommand::parse(b"a=t,f=32,s=1,v=1,i=1,q=2;AAAAAA==").unwrap();
+        state.process_command(transmit, Point::default(), 10.0, 20.0);
+
+        let first = GraphicsCommand::parse(b"a=p,i=1,p=7,c=2,r=1,q=2").unwrap();
+        state.process_command(first, Point::new(Line(0), Column(0)), 10.0, 20.0);
+        let moved = GraphicsCommand::parse(b"a=p,i=1,p=7,c=2,r=1,q=2").unwrap();
+        state.process_command(moved, Point::new(Line(5), Column(3)), 10.0, 20.0);
+
+        assert_eq!(state.placements().len(), 1, "same (image id, placement id) must replace");
+        assert_eq!(state.placements()[0].line, Line(5));
+        assert_eq!(state.placements()[0].column, Column(3));
+    }
+
+    #[test]
+    fn test_delete_all_lowercase_keeps_images() {
+        let mut state = GraphicsState::new();
+        let transmit = GraphicsCommand::parse(b"a=t,f=32,s=1,v=1,i=1,q=2;AAAAAA==").unwrap();
+        state.process_command(transmit, Point::default(), 10.0, 20.0);
+        let place = GraphicsCommand::parse(b"a=p,i=1,p=7,c=2,r=1,q=2").unwrap();
+        state.process_command(place, Point::default(), 10.0, 20.0);
+
+        let clear = GraphicsCommand::parse(b"a=d,d=a,q=2").unwrap();
+        state.process_command(clear, Point::default(), 10.0, 20.0);
+        assert!(state.images().contains_key(&1));
+        assert_eq!(state.placements().len(), 0);
+    }
+
+    #[test]
     fn test_parse_kitty_command() {
         let cmd = GraphicsCommand::parse(b"a=T,f=100,s=20,v=30,c=2,r=3;AAAA").unwrap();
         assert_eq!(cmd.action, Some(Action::TransmitAndDisplay));
@@ -989,8 +1072,8 @@ mod tests {
         let _ = state.process_command(cmd_put, Point::default(), 10.0, 20.0);
         assert!(state.virtual_placements().contains_key(&1));
 
-        // Delete all
-        let cmd_del = GraphicsCommand::parse(b"a=d,d=a").unwrap();
+        // Delete all, freeing the image data.
+        let cmd_del = GraphicsCommand::parse(b"a=d,d=A").unwrap();
         let _ = state.process_command(cmd_del, Point::default(), 10.0, 20.0);
         assert!(state.images().is_empty());
         assert!(state.placements().is_empty());
