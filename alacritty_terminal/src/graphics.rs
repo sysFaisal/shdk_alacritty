@@ -630,6 +630,12 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
     };
 
     let format = cmd.format.unwrap_or(Format::Rgba);
+    // ponytail: client debugging aid; dumps the exact client payload for diffing.
+    if let Some(dir) = std::env::var_os("KITTY_GRAPHICS_DUMP") {
+        let p = std::path::Path::new(&dir);
+        let n = std::fs::read_dir(&dir).map(|i| i.count()).unwrap_or(0);
+        let _ = std::fs::write(p.join(format!("{:03}_i{}.bin", n, cmd.id)), &raw_bytes);
+    }
     match format {
         Format::Png => decode_png(&raw_bytes),
         Format::Rgba => {
@@ -729,6 +735,9 @@ fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), &'static str> {
     let mut reader = decoder.read_info().map_err(|_| "PNG header decode failed")?;
     let mut buf = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).map_err(|_| "PNG frame decode failed")?;
+    if info.bit_depth == png::BitDepth::Sixteen {
+        return decode_png16(bytes);
+    }
     let width = info.width;
     let height = info.height;
 
@@ -768,8 +777,47 @@ fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), &'static str> {
             out
         },
         png::ColorType::Indexed => return Err("Indexed PNG not supported"),
+        _ => return Err("Unsupported PNG color type"),
     };
 
+    Ok((width, height, rgba))
+}
+
+/// Downscale a 16-bit PNG to 8 bits per channel; 16-bit is what image encoders
+/// emit when the source image carries 16-bit samples (e.g. opencode/OpenTUI).
+fn decode_png16(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), &'static str> {
+    let decoder = png::Decoder::new(Cursor::new(bytes));
+    let mut reader = decoder.read_info().map_err(|_| "PNG header decode failed")?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).map_err(|_| "PNG frame decode failed")?;
+    let (width, height) = (info.width, info.height);
+    let data = &buf[..info.buffer_size()];
+
+    // Take the high byte of every big-endian 16-bit sample.
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for quad in data.chunks_exact(8) {
+                rgba.extend_from_slice(&[quad[0], quad[2], quad[4], quad[6]]);
+            }
+        },
+        png::ColorType::Rgb => {
+            for triple in data.chunks_exact(6) {
+                rgba.extend_from_slice(&[triple[0], triple[2], triple[4], 255]);
+            }
+        },
+        png::ColorType::GrayscaleAlpha => {
+            for pair in data.chunks_exact(4) {
+                rgba.extend_from_slice(&[pair[0], pair[0], pair[0], pair[2]]);
+            }
+        },
+        png::ColorType::Grayscale => {
+            for sample in data.chunks_exact(2) {
+                rgba.extend_from_slice(&[sample[0], sample[0], sample[0], 255]);
+            }
+        },
+        png::ColorType::Indexed => return Err("Indexed PNG not supported"),
+    }
     Ok((width, height, rgba))
 }
 
@@ -1034,6 +1082,30 @@ mod tests {
         state.process_command(clear, Point::default(), 10.0, 20.0);
         assert!(state.images().contains_key(&1));
         assert_eq!(state.placements().len(), 0);
+    }
+
+    #[test]
+    fn test_decode_png_16bit() {
+        use std::io::Write;
+        // 2x1 RGBA 16-bit: red + half-transparent green, big-endian samples.
+        let mut png_data = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_data, 2, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Sixteen);
+            let mut w = enc.write_header().unwrap();
+            let samples: [u16; 8] = [0xFFFF, 0, 0, 0xFFFF, 0, 0xFFFF, 0, 0x8000];
+            let mut be = Vec::with_capacity(16);
+            for s in samples {
+                be.extend_from_slice(&s.to_be_bytes());
+            }
+            w.write_image_data(&be).unwrap();
+        }
+        let (w, h, rgba) = decode_png(&png_data).expect("16-bit PNG must decode");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba.len(), 8);
+        // high byte of each 16-bit sample
+        assert_eq!(&rgba, &[255, 0, 0, 255, 0, 255, 0, 128]);
     }
 
     #[test]
