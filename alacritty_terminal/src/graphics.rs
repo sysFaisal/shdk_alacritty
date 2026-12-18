@@ -254,13 +254,59 @@ impl GraphicsState {
         &self.virtual_placements
     }
 
-    /// Scroll placements when grid scrolls.
-    pub fn scroll(&mut self, lines: usize) {
-        for placement in &mut self.placements {
-            placement.line -= lines;
+    /// Scroll placements up when the grid scrolls up.
+    pub fn scroll_up(&mut self, origin: Line, end: Line, lines: usize, full_screen: bool) {
+        if lines == 0 {
+            return;
         }
-        // Keep placements that haven't scrolled infinitely far into history (-50,000 lines).
-        self.placements.retain(|p| p.line.0 > -50000);
+        let shift = lines.min(i32::MAX as usize) as i32;
+        if full_screen {
+            for placement in &mut self.placements {
+                placement.line = Line(placement.line.0.saturating_sub(shift));
+            }
+            // Keep placements that haven't scrolled infinitely far into history (-50,000 lines).
+            self.placements.retain(|p| p.line.0 > -50000);
+        } else {
+            let (origin, end) = (origin.0, end.0);
+            for placement in &mut self.placements {
+                let p_end =
+                    placement.line.0.saturating_add(placement.lines.min(i32::MAX as usize) as i32);
+                if placement.line.0 >= origin && p_end <= end {
+                    placement.line = Line(placement.line.0.saturating_sub(shift));
+                }
+            }
+        }
+    }
+
+    /// Scroll placements down when the grid scrolls down.
+    pub fn scroll_down(&mut self, origin: Line, end: Line, lines: usize, full_screen: bool) {
+        if lines == 0 {
+            return;
+        }
+        let shift = lines.min(i32::MAX as usize) as i32;
+        if full_screen {
+            for placement in &mut self.placements {
+                placement.line = Line(placement.line.0.saturating_add(shift));
+            }
+        } else {
+            let (origin, end) = (origin.0, end.0);
+            for placement in &mut self.placements {
+                let p_end =
+                    placement.line.0.saturating_add(placement.lines.min(i32::MAX as usize) as i32);
+                if placement.line.0 >= origin && p_end <= end {
+                    placement.line = Line(placement.line.0.saturating_add(shift));
+                }
+            }
+        }
+    }
+
+    /// Clear all images, placements and partial uploads (screen clear/reset/alt screen).
+    pub fn clear(&mut self) {
+        self.images.clear();
+        self.placements.clear();
+        self.virtual_placements.clear();
+        self.chunk_buffer = None;
+        self.total_pixels_bytes = 0;
     }
 
     /// Remove placements of `image_id`, or only the one with `placement_id` when nonzero.
@@ -1165,6 +1211,35 @@ mod tests {
         assert_eq!(rgba.len(), 8);
         // high byte of each 16-bit sample
         assert_eq!(&rgba, &[255, 0, 0, 255, 0, 255, 0, 128]);
+    }
+
+    #[test]
+    fn test_scroll_regions_and_clear() {
+        let mut state = GraphicsState::new();
+        for id in 1..=2u32 {
+            let transmit =
+                GraphicsCommand::parse(format!("a=t,f=32,s=1,v=1,i={id},q=2;AAAAAA==").as_bytes())
+                    .unwrap();
+            state.process_command(transmit, Point::default(), 10.0, 20.0);
+        }
+        let in_region = GraphicsCommand::parse(b"a=p,i=1,p=1,c=1,r=2,q=2").unwrap();
+        state.process_command(in_region, Point::new(Line(5), Column(0)), 10.0, 20.0);
+        let outside = GraphicsCommand::parse(b"a=p,i=2,p=1,c=1,r=2,q=2").unwrap();
+        state.process_command(outside, Point::new(Line(10), Column(0)), 10.0, 20.0);
+
+        state.scroll_up(Line(0), Line(8), 1, false);
+        assert_eq!(state.placements()[0].line, Line(4));
+        assert_eq!(state.placements()[1].line, Line(10));
+
+        state.scroll_down(Line(0), Line(8), 1, false);
+        assert_eq!(state.placements()[0].line, Line(5));
+        assert_eq!(state.placements()[1].line, Line(10));
+
+        state.clear();
+        assert!(state.images().is_empty());
+        assert!(state.placements().is_empty());
+        assert!(state.virtual_placements().is_empty());
+        assert_eq!(state.total_pixels_bytes, 0);
     }
 
     #[test]

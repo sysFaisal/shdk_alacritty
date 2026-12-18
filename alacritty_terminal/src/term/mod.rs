@@ -768,6 +768,7 @@ impl<T> Term<T> {
 
     /// Swap primary and alternate screen buffer.
     pub fn swap_alt(&mut self) {
+        self.graphics.clear();
         if !self.mode.contains(TermMode::ALT_SCREEN) {
             // Set alt screen cursor to the current primary screen cursor.
             self.inactive_grid.cursor = self.grid.cursor.clone();
@@ -815,6 +816,8 @@ impl<T> Term<T> {
 
         // Scroll between origin and bottom
         self.grid.scroll_down(&region, lines);
+        let full_screen = region.start <= Line(0) && region.end >= Line(self.screen_lines() as i32);
+        self.graphics.scroll_down(region.start, region.end, lines, full_screen);
         self.mark_fully_damaged();
     }
 
@@ -834,7 +837,8 @@ impl<T> Term<T> {
         self.selection = self.selection.take().and_then(|s| s.rotate(self, &region, lines as i32));
 
         self.grid.scroll_up(&region, lines);
-        self.graphics.scroll(lines);
+        let full_screen = region.start <= Line(0) && region.end >= Line(self.screen_lines() as i32);
+        self.graphics.scroll_up(region.start, region.end, lines, full_screen);
 
         // Scroll vi mode cursor.
         let viewport_top = Line(-(self.grid.display_offset() as i32));
@@ -856,6 +860,7 @@ impl<T> Term<T> {
 
         // Clear grid.
         self.grid.reset_region(..);
+        self.graphics.clear();
         self.mark_fully_damaged();
     }
 
@@ -1858,6 +1863,7 @@ impl<T: EventListener> Handler for Term<T> {
                 }
 
                 self.selection = None;
+                self.graphics.clear();
             },
             ansi::ClearMode::Saved if self.history_size() > 0 => {
                 self.grid.clear_history();
@@ -1897,6 +1903,7 @@ impl<T: EventListener> Handler for Term<T> {
         self.cursor_style = None;
         self.grid.reset();
         self.inactive_grid.reset();
+        self.graphics.clear();
         self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
         self.tabs = TabStops::new(self.columns());
         self.title_stack = Vec::new();
