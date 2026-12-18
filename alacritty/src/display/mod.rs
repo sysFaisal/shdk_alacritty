@@ -45,7 +45,7 @@ use crate::config::window::Dimensions;
 use crate::config::window::StartupMode;
 use crate::display::bell::VisualBell;
 use crate::display::color::{List, Rgb};
-use crate::display::content::{RenderableContent, RenderableCursor};
+use crate::display::content::{RenderableCell, RenderableContent, RenderableCursor};
 use crate::display::cursor::{CursorTrailState, IntoRects};
 use crate::display::damage::{DamageTracker, damage_y_to_viewport_y};
 use crate::display::hint::{HintMatch, HintState};
@@ -400,6 +400,11 @@ pub struct Display {
 
     glyph_cache: GlyphCache,
     meter: Meter,
+
+    // Reused per-frame scratch buffers to avoid allocation churn.
+    grid_cells: Vec<RenderableCell>,
+    under_text_rects: Vec<(i32, i32, i32, i32)>,
+    placeholder_tiles: Vec<PlaceholderTile>,
 }
 
 impl Display {
@@ -543,6 +548,9 @@ impl Display {
             cursor_hidden: Default::default(),
             meter: Default::default(),
             ime: Default::default(),
+            grid_cells: Vec::new(),
+            under_text_rects: Vec::new(),
+            placeholder_tiles: Vec::new(),
         })
     }
 
@@ -786,8 +794,9 @@ impl Display {
         search_state: &mut SearchState,
     ) {
         // Collect renderable content before the terminal is dropped.
+        let mut grid_cells = std::mem::take(&mut self.grid_cells);
+        grid_cells.clear();
         let mut content = RenderableContent::new(config, self, &terminal, search_state);
-        let mut grid_cells = Vec::new();
         for cell in &mut content {
             grid_cells.push(cell);
         }
@@ -821,13 +830,23 @@ impl Display {
         // Kitty z-order: placements with z < 0 must be visible above cell backgrounds
         // but below text. Since the image UnderText pass runs before the grid bg pass,
         // cells covered by such placements get their background suppressed here.
-        let under_text_rects: Vec<(i32, i32, i32, i32)> = graphics
-            .placements()
-            .iter()
-            .filter(|p| p.z_index < 0)
-            .filter(|p| placement_visible(p, display_offset, size_info.screen_lines()))
-            .map(|p| (p.line.0 + display_offset as i32, p.column.0 as i32, p.lines as i32, p.columns as i32))
-            .collect();
+        let mut under_text_rects = std::mem::take(&mut self.under_text_rects);
+        under_text_rects.clear();
+        under_text_rects.extend(
+            graphics
+                .placements()
+                .iter()
+                .filter(|p| p.z_index < 0)
+                .filter(|p| placement_visible(p, display_offset, size_info.screen_lines()))
+                .map(|p| {
+                    (
+                        p.line.0 + display_offset as i32,
+                        p.column.0 as i32,
+                        p.lines as i32,
+                        p.columns as i32,
+                    )
+                }),
+        );
         if !under_text_rects.is_empty() {
             let cursor_viewport = term::point_to_viewport(display_offset, cursor_point);
             for cell in &mut grid_cells {
@@ -843,6 +862,7 @@ impl Display {
                 }
             }
         }
+        self.under_text_rects = under_text_rects;
 
         // Drop terminal as early as possible to free lock.
         drop(terminal);
@@ -892,7 +912,8 @@ impl Display {
         let has_highlighted_hint =
             self.highlighted_hint.is_some() || self.vi_highlighted_hint.is_some();
 
-        let mut placeholder_tiles = Vec::new();
+        let mut placeholder_tiles = std::mem::take(&mut self.placeholder_tiles);
+        placeholder_tiles.clear();
         // (image_id, placement_id, viewport_line, row, col) of the previous placeholder cell.
         let mut prev_tile: Option<(u32, u32, usize, usize, usize)> = None;
 
@@ -977,7 +998,7 @@ impl Display {
             let vi_highlighted_hint = &self.vi_highlighted_hint;
             let damage_tracker = &mut self.damage_tracker;
 
-            let cells = grid_cells.into_iter().map(|mut cell| {
+            let cells = grid_cells.drain(..).map(|mut cell| {
                 // Underline hints hovered by mouse or vi mode cursor.
                 if has_highlighted_hint {
                     let point = term::viewport_to_point(display_offset, cell.point);
@@ -999,6 +1020,7 @@ impl Display {
             });
             self.renderer.draw_cells(&size_info, glyph_cache, cells);
         }
+        self.grid_cells = grid_cells;
 
         self.renderer.draw_images(
             &size_info,
@@ -1007,6 +1029,7 @@ impl Display {
             &placeholder_tiles,
             ImageZPass::OverText,
         );
+        self.placeholder_tiles = placeholder_tiles;
 
         if config.cursor.trail.enabled {
             let trail = self.cursor_trail.update(

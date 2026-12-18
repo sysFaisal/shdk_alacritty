@@ -326,11 +326,11 @@ pub struct Term<T> {
     /// Information about damaged cells.
     damage: TermDamageState,
 
-    /// Kitty graphics protocol state for the active screen.
-    pub graphics: GraphicsState,
+    /// Kitty graphics protocol state for the active screen (shared cheaply with the renderer).
+    pub graphics: Arc<GraphicsState>,
 
     /// Kitty graphics protocol state for the inactive screen buffer.
-    inactive_graphics: GraphicsState,
+    inactive_graphics: Arc<GraphicsState>,
 
     /// Pixel dimensions of a cell for graphics scaling.
     pub cell_width: f32,
@@ -413,8 +413,10 @@ impl<T> Term<T> {
     {
         if let Some(cmd) = GraphicsCommand::parse(bytes) {
             let cursor = self.grid.cursor.point;
-            self.graphics.set_viewport(self.grid.display_offset(), self.screen_lines());
-            let (reply, advance) = self.graphics.process_command(
+            let display_offset = self.grid.display_offset();
+            let screen_lines = self.screen_lines();
+            Arc::make_mut(&mut self.graphics).set_viewport(display_offset, screen_lines);
+            let (reply, advance) = Arc::make_mut(&mut self.graphics).process_command(
                 cmd,
                 cursor,
                 self.cell_width,
@@ -491,9 +493,9 @@ impl<T> Term<T> {
             graphics: {
                 let mut graphics = GraphicsState::new();
                 graphics.set_memory_limit(config.graphics_memory_limit);
-                graphics
+                Arc::new(graphics)
             },
-            inactive_graphics: GraphicsState::new(),
+            inactive_graphics: Arc::new(GraphicsState::new()),
             cell_width: 10.0,
             cell_height: 20.0,
             config,
@@ -793,11 +795,11 @@ impl<T> Term<T> {
 
             // Alt screen starts with no images; primary graphics stay dormant.
             mem::swap(&mut self.graphics, &mut self.inactive_graphics);
-            self.graphics.clear();
+            Arc::make_mut(&mut self.graphics).clear();
         } else {
             // Restore primary graphics and discard the alt screen's images.
             mem::swap(&mut self.graphics, &mut self.inactive_graphics);
-            self.inactive_graphics.clear();
+            Arc::make_mut(&mut self.inactive_graphics).clear();
         }
 
         mem::swap(&mut self.keyboard_mode_stack, &mut self.inactive_keyboard_mode_stack);
@@ -837,7 +839,7 @@ impl<T> Term<T> {
         // Scroll between origin and bottom
         self.grid.scroll_down(&region, lines);
         let full_screen = region.start <= Line(0) && region.end >= Line(self.screen_lines() as i32);
-        self.graphics.scroll_down(region.start, region.end, lines, full_screen);
+        Arc::make_mut(&mut self.graphics).scroll_down(region.start, region.end, lines, full_screen);
         self.mark_fully_damaged();
     }
 
@@ -858,7 +860,7 @@ impl<T> Term<T> {
 
         self.grid.scroll_up(&region, lines);
         let full_screen = region.start <= Line(0) && region.end >= Line(self.screen_lines() as i32);
-        self.graphics.scroll_up(region.start, region.end, lines, full_screen);
+        Arc::make_mut(&mut self.graphics).scroll_up(region.start, region.end, lines, full_screen);
 
         // Scroll vi mode cursor.
         let viewport_top = Line(-(self.grid.display_offset() as i32));
@@ -880,7 +882,7 @@ impl<T> Term<T> {
 
         // Clear grid.
         self.grid.reset_region(..);
-        self.graphics.clear();
+        Arc::make_mut(&mut self.graphics).clear();
         self.mark_fully_damaged();
     }
 
@@ -1883,7 +1885,7 @@ impl<T: EventListener> Handler for Term<T> {
                 }
 
                 self.selection = None;
-                self.graphics.clear();
+                Arc::make_mut(&mut self.graphics).clear();
             },
             ansi::ClearMode::Saved if self.history_size() > 0 => {
                 self.grid.clear_history();
@@ -1923,8 +1925,8 @@ impl<T: EventListener> Handler for Term<T> {
         self.cursor_style = None;
         self.grid.reset();
         self.inactive_grid.reset();
-        self.graphics.clear();
-        self.inactive_graphics.clear();
+        Arc::make_mut(&mut self.graphics).clear();
+        Arc::make_mut(&mut self.inactive_graphics).clear();
         self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
         self.tabs = TabStops::new(self.columns());
         self.title_stack = Vec::new();
