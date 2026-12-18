@@ -196,6 +196,17 @@ pub struct ImagePlacement {
     pub src_h: u32,
 }
 
+/// Return freed heap pages to the OS on glibc systems after large image removals.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_heap() {
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_heap() {}
+
 /// Whether a placement overlaps the visible viewport for the current scroll offset.
 pub fn placement_visible(
     placement: &ImagePlacement,
@@ -338,11 +349,15 @@ impl GraphicsState {
 
     /// Clear all images, placements and partial uploads (screen clear/reset/alt screen).
     pub fn clear(&mut self) {
+        let had_images = self.total_pixels_bytes > 0;
         self.images.clear();
         self.placements.clear();
         self.virtual_placements.clear();
         self.chunk_buffer = None;
         self.total_pixels_bytes = 0;
+        if had_images {
+            trim_heap();
+        }
     }
 
     /// Remove placements of `image_id`, or only the one with `placement_id` when nonzero.
@@ -467,6 +482,7 @@ impl GraphicsState {
                 (Some(response), None)
             },
             Action::Delete => {
+                let bytes_before = self.total_pixels_bytes;
                 // Any delete aborts an in-progress chunked upload.
                 self.chunk_buffer = None;
                 // Kitty keeps the image data on a lowercase selector so the client can
@@ -604,6 +620,9 @@ impl GraphicsState {
                 } else {
                     self.clear();
                 }
+                if bytes_before.saturating_sub(self.total_pixels_bytes) >= 1024 * 1024 {
+                    trim_heap();
+                }
                 (None, None)
             },
             Action::Put => {
@@ -705,6 +724,7 @@ impl GraphicsState {
                 // Evict older unreferenced images first if the memory budget is exceeded.
                 let memory_limit = self.memory_limit();
                 if self.total_pixels_bytes > memory_limit {
+                    let bytes_before_evict = self.total_pixels_bytes;
                     let mut unpinned: Vec<(u32, u64)> = self
                         .images
                         .iter()
@@ -724,6 +744,11 @@ impl GraphicsState {
                             self.total_pixels_bytes =
                                 self.total_pixels_bytes.saturating_sub(removed.pixels.len());
                         }
+                    }
+                    if bytes_before_evict.saturating_sub(self.total_pixels_bytes)
+                        >= 1024 * 1024
+                    {
+                        trim_heap();
                     }
                 }
 
