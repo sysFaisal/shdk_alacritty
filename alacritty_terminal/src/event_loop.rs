@@ -156,7 +156,15 @@ where
             let parser = &mut state.parser;
             state.graphics_parser.advance(&buf[..unprocessed], |item| match item {
                 GraphicsStreamItem::Text(text) => parser.advance(terminal, text),
-                GraphicsStreamItem::Graphics(bytes) => terminal.handle_kitty_graphics(&bytes),
+                GraphicsStreamItem::Graphics(bytes) => {
+                    // Inside a synchronized update (CSI ?2026h) the parser holds the preceding
+                    // text, including cursor moves, in its sync buffer. Flush it so the graphics
+                    // command sees the cursor where the client positioned it.
+                    if parser.sync_bytes_count() > 0 {
+                        parser.stop_sync(terminal);
+                    }
+                    terminal.handle_kitty_graphics(&bytes)
+                },
             });
 
             processed += unprocessed;

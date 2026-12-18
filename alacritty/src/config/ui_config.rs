@@ -29,6 +29,7 @@ use crate::config::cursor::Cursor;
 use crate::config::debug::Debug;
 use crate::config::font::Font;
 use crate::config::general::General;
+use crate::config::graphics::Graphics;
 use crate::config::mouse::Mouse;
 use crate::config::scrolling::Scrolling;
 use crate::config::selection::Selection;
@@ -50,6 +51,9 @@ pub struct UiConfig {
 
     /// How much scrolling history to keep.
     pub scrolling: Scrolling,
+
+    /// Kitty graphics settings.
+    pub graphics: Graphics,
 
     /// Cursor configuration.
     pub cursor: Cursor,
@@ -120,6 +124,7 @@ impl UiConfig {
         TermConfig {
             semantic_escape_chars: self.selection.semantic_escape_chars.clone(),
             scrolling_history: self.scrolling.history() as usize,
+            graphics_memory_limit: self.graphics.memory_limit_bytes(),
             vi_mode_cursor_style: self.cursor.vi_mode_style(),
             default_cursor_style: self.cursor.style(),
             osc52: self.terminal.osc52.0,

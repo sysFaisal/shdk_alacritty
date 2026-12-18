@@ -31,7 +31,7 @@ struct ScrollingHistory(u32);
 
 impl Default for ScrollingHistory {
     fn default() -> Self {
-        Self(10_000)
+        Self(5_000)
     }
 }
 

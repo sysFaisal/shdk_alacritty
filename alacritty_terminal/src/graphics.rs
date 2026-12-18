@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[cfg(target_family = "unix")]
@@ -58,6 +59,7 @@ pub struct GraphicsCommand {
     pub unicode_placement: bool, // U=1 for unicode placeholder mode
     pub data_sz: u32,          // S= total size hint (used with t=s)
     pub data_offset: u32,      // O= offset into file/shm
+    pub image_number: u32,     // I= number of images for d=n/N
     pub src_width: u32,        // w= crop width
     pub src_height: u32,       // h= crop height
     pub payload: Vec<u8>,
@@ -93,6 +95,7 @@ impl GraphicsCommand {
             unicode_placement: false,
             data_sz: 0,
             data_offset: 0,
+            image_number: 0,
             src_width: 0,
             src_height: 0,
             payload: payload.to_vec(),
@@ -111,12 +114,13 @@ impl GraphicsCommand {
                 match key {
                     "a" => {
                         cmd.action = match val {
-                            "t" | "T" => Some(Action::TransmitAndDisplay),
+                            // Kitty: lowercase `t` only transmits; `T` also displays it.
+                            "t" => Some(Action::Transmit),
+                            "T" => Some(Action::TransmitAndDisplay),
                             "q" => Some(Action::Query),
                             "p" => Some(Action::Put),
                             "d" => Some(Action::Delete),
-                            "f" => Some(Action::Transmit),
-                            _ => Some(Action::TransmitAndDisplay),
+                            _ => Some(Action::Transmit),
                         };
                     },
                     "d" => {
@@ -145,6 +149,7 @@ impl GraphicsCommand {
                     "h" => cmd.src_height = val.parse().unwrap_or(0),
                     "S" => cmd.data_sz = val.parse().unwrap_or(0),
                     "O" => cmd.data_offset = val.parse().unwrap_or(0),
+                    "I" => cmd.image_number = val.parse().unwrap_or(0),
                     "c" => cmd.columns = val.parse().unwrap_or(0),
                     "r" => cmd.lines = val.parse().unwrap_or(0),
                     "x" => cmd.x_offset = val.parse().unwrap_or(0),
@@ -191,6 +196,28 @@ pub struct ImagePlacement {
     pub src_h: u32,
 }
 
+/// Return freed heap pages to the OS on glibc systems after large image removals.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_heap() {
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_heap() {}
+
+/// Whether a placement overlaps the visible viewport for the current scroll offset.
+pub fn placement_visible(
+    placement: &ImagePlacement,
+    display_offset: usize,
+    screen_lines: usize,
+) -> bool {
+    let top = placement.line.0 as i64 + display_offset as i64;
+    let bottom = top + placement.lines as i64;
+    top < screen_lines as i64 && bottom > 0
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VirtualPlacement {
     pub columns: usize,
@@ -201,28 +228,51 @@ pub struct VirtualPlacement {
 pub struct PlaceholderTile {
     pub point: Point<usize>,
     pub image_id: u32,
+    pub placement_id: u32,
     pub row: usize,
     pub col: usize,
 }
 
 pub const MAX_GRAPHICS_PAYLOAD_SIZE: usize = 128 * 1024 * 1024; // 128 MB
-pub const MAX_STORED_IMAGE_BYTES: usize = 256 * 1024 * 1024; // 256 MB LRU image memory cap
+pub const MAX_STORED_IMAGE_BYTES: usize = 64 * 1024 * 1024; // default stored image memory cap
 
 /// State tracking images, placements, and chunked transfer buffers.
 #[derive(Default, Debug, Clone)]
 pub struct GraphicsState {
     images: HashMap<u32, StoredImage>,
     placements: Vec<ImagePlacement>,
-    virtual_placements: HashMap<u32, VirtualPlacement>,
+    virtual_placements: HashMap<(u32, u32), VirtualPlacement>,
     chunk_buffer: Option<GraphicsCommand>,
     next_auto_id: u32,
     next_image_version: u64,
     total_pixels_bytes: usize,
+    display_offset: usize,
+    screen_lines: usize,
+    memory_limit: usize,
 }
 
 impl GraphicsState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Update the viewport geometry used by delete commands.
+    pub fn set_viewport(&mut self, display_offset: usize, screen_lines: usize) {
+        self.display_offset = display_offset;
+        self.screen_lines = screen_lines;
+    }
+
+    /// Set the maximum stored image memory in bytes.
+    pub fn set_memory_limit(&mut self, limit: usize) {
+        self.memory_limit = limit;
+    }
+
+    fn memory_limit(&self) -> usize {
+        if self.memory_limit == 0 {
+            MAX_STORED_IMAGE_BYTES
+        } else {
+            self.memory_limit
+        }
     }
 
     pub fn images(&self) -> &HashMap<u32, StoredImage> {
@@ -237,17 +287,156 @@ impl GraphicsState {
         &mut self.placements
     }
 
-    pub fn virtual_placements(&self) -> &HashMap<u32, VirtualPlacement> {
+    pub fn virtual_placements(&self) -> &HashMap<(u32, u32), VirtualPlacement> {
         &self.virtual_placements
     }
 
-    /// Scroll placements when grid scrolls.
-    pub fn scroll(&mut self, lines: usize) {
-        for placement in &mut self.placements {
-            placement.line -= lines;
+    /// Look up a virtual placement by image id and placement id.
+    /// A zero placement id may match any placement of that image.
+    pub fn virtual_placement(&self, image_id: u32, placement_id: u32) -> Option<&VirtualPlacement> {
+        if placement_id != 0 {
+            self.virtual_placements.get(&(image_id, placement_id))
+        } else {
+            self.virtual_placements
+                .iter()
+                .filter(|&(&(id, _), _)| id == image_id)
+                .min_by_key(|&(&(_, pid), _)| pid)
+                .map(|(_, v)| v)
         }
-        // Keep placements that haven't scrolled infinitely far into history (-50,000 lines).
-        self.placements.retain(|p| p.line.0 > -50000);
+    }
+
+    /// Scroll placements up when the grid scrolls up.
+    pub fn scroll_up(&mut self, origin: Line, end: Line, lines: usize, full_screen: bool) {
+        if lines == 0 {
+            return;
+        }
+        let shift = lines.min(i32::MAX as usize) as i32;
+        if full_screen {
+            for placement in &mut self.placements {
+                placement.line = Line(placement.line.0.saturating_sub(shift));
+            }
+            // Keep placements that haven't scrolled infinitely far into history (-50,000 lines).
+            self.placements.retain(|p| p.line.0 > -50000);
+        } else {
+            let (origin, end) = (origin.0, end.0);
+            for placement in &mut self.placements {
+                let p_end =
+                    placement.line.0.saturating_add(placement.lines.min(i32::MAX as usize) as i32);
+                if placement.line.0 >= origin && p_end <= end {
+                    placement.line = Line(placement.line.0.saturating_sub(shift));
+                }
+            }
+        }
+    }
+
+    /// Scroll placements down when the grid scrolls down.
+    pub fn scroll_down(&mut self, origin: Line, end: Line, lines: usize, full_screen: bool) {
+        if lines == 0 {
+            return;
+        }
+        let shift = lines.min(i32::MAX as usize) as i32;
+        if full_screen {
+            for placement in &mut self.placements {
+                placement.line = Line(placement.line.0.saturating_add(shift));
+            }
+        } else {
+            let (origin, end) = (origin.0, end.0);
+            for placement in &mut self.placements {
+                let p_end =
+                    placement.line.0.saturating_add(placement.lines.min(i32::MAX as usize) as i32);
+                if placement.line.0 >= origin && p_end <= end {
+                    placement.line = Line(placement.line.0.saturating_add(shift));
+                }
+            }
+        }
+    }
+
+    /// Clear all images, placements and partial uploads (screen clear/reset/alt screen).
+    pub fn clear(&mut self) {
+        let had_images = self.total_pixels_bytes > 0;
+        self.images.clear();
+        self.placements.clear();
+        self.virtual_placements.clear();
+        self.chunk_buffer = None;
+        self.total_pixels_bytes = 0;
+        if had_images {
+            trim_heap();
+        }
+    }
+
+    /// Remove placements of `image_id`, or only the one with `placement_id` when nonzero.
+    fn drop_placements(&mut self, image_id: u32, placement_id: u32) {
+        self.placements.retain(|p| {
+            !(p.image_id == image_id && (placement_id == 0 || p.placement_id == placement_id))
+        });
+    }
+
+    fn remove_virtual_placements(&mut self, image_id: u32, placement_id: u32) {
+        if placement_id == 0 {
+            self.virtual_placements.retain(|&(id, _), _| id != image_id);
+        } else {
+            self.virtual_placements.remove(&(image_id, placement_id));
+        }
+    }
+
+    fn has_image_refs(&self, image_id: u32) -> bool {
+        self.placements.iter().any(|p| p.image_id == image_id)
+            || self.virtual_placements.keys().any(|&(id, _)| id == image_id)
+    }
+
+    fn free_image(&mut self, image_id: u32) {
+        if let Some(removed) = self.images.remove(&image_id) {
+            self.total_pixels_bytes = self.total_pixels_bytes.saturating_sub(removed.pixels.len());
+        }
+        self.virtual_placements.retain(|&(id, _), _| id != image_id);
+    }
+
+    fn free_image_if_unused(&mut self, image_id: u32) {
+        if !self.has_image_refs(image_id) {
+            self.free_image(image_id);
+        }
+    }
+
+    fn free_unreferenced_images(&mut self) {
+        let ids: Vec<u32> = self.images.keys().copied().collect();
+        for id in ids {
+            self.free_image_if_unused(id);
+        }
+    }
+
+    fn delete_placements_where<F: Fn(&ImagePlacement) -> bool>(&mut self, pred: F, keep_data: bool) {
+        self.placements.retain(|p| !pred(p));
+        if !keep_data {
+            self.free_unreferenced_images();
+        }
+    }
+
+    /// Convert 1-based delete cell coordinates to a grid line for the current viewport.
+    fn delete_cell_line(&self, y: u32) -> i32 {
+        y.saturating_sub(1) as i32 - self.display_offset as i32
+    }
+
+    fn delete_cell_col(x: u32) -> usize {
+        x.saturating_sub(1) as usize
+    }
+
+    fn placement_hits_cell(p: &ImagePlacement, line: i32, col: usize) -> bool {
+        let p_bottom =
+            p.line.0.saturating_add(p.lines.min(i32::MAX as usize) as i32);
+        p.line.0 <= line
+            && line < p_bottom
+            && p.column.0 <= col
+            && col < p.column.0.saturating_add(p.columns)
+    }
+
+    /// A new placement replaces the one with the same (image id, placement id), per kitty.
+    fn push_placement(&mut self, placement: ImagePlacement) {
+        if placement.placement_id != 0 {
+            self.placements.retain(|p| {
+                !(p.image_id == placement.image_id && p.placement_id == placement.placement_id)
+            });
+        }
+        self.placements.push(placement);
     }
 
     /// Process a parsed command. Returns an optional PTY response string.
@@ -260,6 +449,18 @@ impl GraphicsState {
     ) -> (Option<String>, Option<(usize, usize, bool)>) {
         // Handle chunking
         if cmd.more {
+            let current_len = self.chunk_buffer.as_ref().map_or(0, |buf| buf.payload.len());
+            let total_len = current_len.saturating_add(cmd.payload.len());
+            if total_len > MAX_GRAPHICS_PAYLOAD_SIZE {
+                let id = self.chunk_buffer.as_ref().map_or(cmd.id, |buf| buf.id);
+                self.chunk_buffer = None;
+                let reply = if id > 0 && cmd.quiet < 2 {
+                    Some(format!("\x1b_Gi={id};EINVAL: payload too large\x1b\\"))
+                } else {
+                    None
+                };
+                return (reply, None);
+            }
             if let Some(buf) = &mut self.chunk_buffer {
                 buf.payload.extend_from_slice(&cmd.payload);
             } else {
@@ -276,7 +477,7 @@ impl GraphicsState {
             cmd
         };
 
-        let action = full_cmd.action.unwrap_or(Action::TransmitAndDisplay);
+        let action = full_cmd.action.unwrap_or(Action::Transmit);
 
         match action {
             Action::Query => {
@@ -285,43 +486,146 @@ impl GraphicsState {
                 (Some(response), None)
             },
             Action::Delete => {
+                let bytes_before = self.total_pixels_bytes;
+                // Any delete aborts an in-progress chunked upload.
+                self.chunk_buffer = None;
+                // Kitty keeps the image data on a lowercase selector so the client can
+                // re-place it; only the uppercase form frees the pixels. Clients such as
+                // OpenTUI delete each placement with `d=i,i=N,p=P` on every relayout.
+                let keep_data = full_cmd.delete_action.is_some_and(|d| d.is_ascii_lowercase());
                 if let Some(d) = full_cmd.delete_action {
                     match d {
                         'a' | 'A' => {
-                            self.images.clear();
-                            self.placements.clear();
-                            self.virtual_placements.clear();
-                            self.total_pixels_bytes = 0;
+                            if self.screen_lines > 0 {
+                                let offset = self.display_offset;
+                                let lines = self.screen_lines;
+                                self.delete_placements_where(
+                                    |p| placement_visible(p, offset, lines),
+                                    keep_data,
+                                );
+                            } else {
+                                self.placements.clear();
+                                if !keep_data {
+                                    let ids: Vec<u32> = self.images.keys().copied().collect();
+                                    for id in ids {
+                                        self.free_image_if_unused(id);
+                                    }
+                                }
+                            }
                         },
                         'i' | 'I' if full_cmd.id > 0 => {
-                            if let Some(removed) = self.images.remove(&full_cmd.id) {
-                                self.total_pixels_bytes =
-                                    self.total_pixels_bytes.saturating_sub(removed.pixels.len());
+                            self.drop_placements(full_cmd.id, full_cmd.placement_id);
+                            self.remove_virtual_placements(full_cmd.id, full_cmd.placement_id);
+                            if !keep_data {
+                                self.free_image_if_unused(full_cmd.id);
                             }
-                            self.placements.retain(|p| p.image_id != full_cmd.id);
-                            self.virtual_placements.remove(&full_cmd.id);
                         },
-                        'p' | 'P' if full_cmd.id > 0 => {
-                            self.placements.retain(|p| {
-                                !(p.image_id == full_cmd.id
-                                    && (full_cmd.placement_id == 0
-                                        || p.placement_id == full_cmd.placement_id))
-                            });
+                        'n' | 'N' => {
+                            let count = if full_cmd.image_number == 0 {
+                                1
+                            } else {
+                                full_cmd.image_number as usize
+                            };
+                            let mut newest: Vec<(u32, u64)> = self
+                                .images
+                                .iter()
+                                .map(|(&id, img)| (id, img.version))
+                                .collect();
+                            newest.sort_by_key(|&(_, version)| std::cmp::Reverse(version));
+                            for (id, _) in newest.into_iter().take(count) {
+                                self.drop_placements(id, full_cmd.placement_id);
+                                if full_cmd.placement_id == 0 {
+                                    self.remove_virtual_placements(id, 0);
+                                }
+                                if !keep_data {
+                                    self.free_image_if_unused(id);
+                                }
+                            }
                         },
+                        'p' | 'P' => {
+                            let line = self.delete_cell_line(full_cmd.y_offset);
+                            let col = Self::delete_cell_col(full_cmd.x_offset);
+                            self.delete_placements_where(
+                                |p| Self::placement_hits_cell(p, line, col),
+                                keep_data,
+                            );
+                        },
+                        'q' | 'Q' => {
+                            let line = self.delete_cell_line(full_cmd.y_offset);
+                            let col = Self::delete_cell_col(full_cmd.x_offset);
+                            let z = full_cmd.z_index;
+                            self.delete_placements_where(
+                                |p| {
+                                    p.z_index == z
+                                        && Self::placement_hits_cell(p, line, col)
+                                },
+                                keep_data,
+                            );
+                        },
+                        'c' | 'C' => {
+                            let line = cursor.line.0;
+                            let col = cursor.column.0;
+                            self.delete_placements_where(
+                                |p| Self::placement_hits_cell(p, line, col),
+                                keep_data,
+                            );
+                        },
+                        'x' | 'X' => {
+                            let col = Self::delete_cell_col(full_cmd.x_offset);
+                            self.delete_placements_where(
+                                |p| {
+                                    p.column.0 <= col
+                                        && col < p.column.0.saturating_add(p.columns)
+                                },
+                                keep_data,
+                            );
+                        },
+                        'y' | 'Y' => {
+                            let line = self.delete_cell_line(full_cmd.y_offset);
+                            self.delete_placements_where(
+                                |p| {
+                                    let p_bottom = p
+                                        .line
+                                        .0
+                                        .saturating_add(p.lines.min(i32::MAX as usize) as i32);
+                                    p.line.0 <= line && line < p_bottom
+                                },
+                                keep_data,
+                            );
+                        },
+                        'z' | 'Z' => {
+                            let z = full_cmd.z_index;
+                            self.delete_placements_where(|p| p.z_index == z, keep_data);
+                        },
+                        'r' | 'R' => {
+                            let lo = full_cmd.x_offset;
+                            let hi = full_cmd.y_offset.max(lo);
+                            let ids: Vec<u32> = self
+                                .images
+                                .keys()
+                                .copied()
+                                .filter(|&id| id >= lo && id <= hi)
+                                .collect();
+                            for id in ids {
+                                self.drop_placements(id, 0);
+                                self.remove_virtual_placements(id, 0);
+                                if !keep_data {
+                                    self.free_image_if_unused(id);
+                                }
+                            }
+                        },
+                        'f' | 'F' => {},
                         _ => {},
                     }
                 } else if full_cmd.id > 0 {
-                    if let Some(removed) = self.images.remove(&full_cmd.id) {
-                        self.total_pixels_bytes =
-                            self.total_pixels_bytes.saturating_sub(removed.pixels.len());
-                    }
-                    self.placements.retain(|p| p.image_id != full_cmd.id);
-                    self.virtual_placements.remove(&full_cmd.id);
+                    self.drop_placements(full_cmd.id, 0);
+                    self.remove_virtual_placements(full_cmd.id, 0);
+                    self.free_image(full_cmd.id);
                 } else {
-                    self.images.clear();
-                    self.placements.clear();
-                    self.virtual_placements.clear();
-                    self.total_pixels_bytes = 0;
+                    self.clear();
+                }
+                if bytes_before.saturating_sub(self.total_pixels_bytes) >= 1024 * 1024 {
+                    trim_heap();
                 }
                 (None, None)
             },
@@ -348,11 +652,11 @@ impl GraphicsState {
                     );
                     if full_cmd.unicode_placement {
                         self.virtual_placements.insert(
-                            id,
+                            (id, full_cmd.placement_id),
                             VirtualPlacement { columns: cols, lines },
                         );
                     } else {
-                        self.placements.push(ImagePlacement {
+                        self.push_placement(ImagePlacement {
                             image_id: id,
                             placement_id: full_cmd.placement_id,
                             line: cursor.line,
@@ -421,26 +725,34 @@ impl GraphicsState {
                 }
                 self.total_pixels_bytes += pixel_len;
 
-                // Evict unreferenced images if memory budget is exceeded
-                if self.total_pixels_bytes > MAX_STORED_IMAGE_BYTES {
-                    let unpinned: Vec<u32> = self
+                // Evict older unreferenced images first if the memory budget is exceeded.
+                let memory_limit = self.memory_limit();
+                if self.total_pixels_bytes > memory_limit {
+                    let bytes_before_evict = self.total_pixels_bytes;
+                    let mut unpinned: Vec<(u32, u64)> = self
                         .images
-                        .keys()
-                        .copied()
-                        .filter(|&id| {
+                        .iter()
+                        .filter(|&(&id, _)| {
                             id != image_id
                                 && !self.placements.iter().any(|p| p.image_id == id)
-                                && !self.virtual_placements.contains_key(&id)
+                                && !self.virtual_placements.keys().any(|&(vid, _)| vid == id)
                         })
+                        .map(|(&id, img)| (id, img.version))
                         .collect();
-                    for unpinned_id in unpinned {
-                        if self.total_pixels_bytes <= MAX_STORED_IMAGE_BYTES {
+                    unpinned.sort_by_key(|&(_, version)| version);
+                    for (unpinned_id, _) in unpinned {
+                        if self.total_pixels_bytes <= memory_limit {
                             break;
                         }
                         if let Some(removed) = self.images.remove(&unpinned_id) {
                             self.total_pixels_bytes =
                                 self.total_pixels_bytes.saturating_sub(removed.pixels.len());
                         }
+                    }
+                    if bytes_before_evict.saturating_sub(self.total_pixels_bytes)
+                        >= 1024 * 1024
+                    {
+                        trim_heap();
                     }
                 }
 
@@ -466,12 +778,12 @@ impl GraphicsState {
                     
                     if full_cmd.unicode_placement {
                         self.virtual_placements.insert(
-                            image_id,
+                            (image_id, full_cmd.placement_id),
                             VirtualPlacement { columns: cols, lines },
                         );
                         None // Don't move cursor for U=1
                     } else {
-                        self.placements.push(ImagePlacement {
+                        self.push_placement(ImagePlacement {
                             image_id,
                             placement_id: full_cmd.placement_id,
                             line: cursor.line,
@@ -552,12 +864,27 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
     let mut raw_bytes = match medium {
         Medium::Direct => decode_base64(&cmd.payload)?,
         Medium::File | Medium::TempFile => {
+            const FILE_READ_ERROR: &str = "File read failed";
             let path_bytes = decode_base64(&cmd.payload).unwrap_or_else(|_| cmd.payload.clone());
-            let path_str = std::str::from_utf8(&path_bytes).map_err(|_| "Invalid file path")?;
-            let path = path_str.trim();
-            let data = std::fs::read(path).map_err(|_| "File read failed")?;
-            if medium == Medium::TempFile {
-                let _ = std::fs::remove_file(path);
+            let path_str =
+                std::str::from_utf8(&path_bytes).map_err(|_| FILE_READ_ERROR)?.trim();
+            let canonical = std::fs::canonicalize(path_str).map_err(|_| FILE_READ_ERROR)?;
+            if is_sensitive_path(&canonical) {
+                return Err(FILE_READ_ERROR);
+            }
+            let file = std::fs::File::open(&canonical).map_err(|_| FILE_READ_ERROR)?;
+            let metadata = file.metadata().map_err(|_| FILE_READ_ERROR)?;
+            if !metadata.is_file() {
+                return Err(FILE_READ_ERROR);
+            }
+            let limit = MAX_GRAPHICS_PAYLOAD_SIZE;
+            let mut data = Vec::new();
+            file.take(limit as u64 + 1).read_to_end(&mut data).map_err(|_| FILE_READ_ERROR)?;
+            if data.len() > limit {
+                return Err(FILE_READ_ERROR);
+            }
+            if medium == Medium::TempFile && temp_file_deletable(&canonical) {
+                let _ = std::fs::remove_file(&canonical);
             }
             data
         },
@@ -570,16 +897,20 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
         },
     };
 
+    if raw_bytes.len() > MAX_GRAPHICS_PAYLOAD_SIZE {
+        return Err("Payload size exceeds maximum limit");
+    }
+
     let format = cmd.format.unwrap_or(Format::Rgba);
     match format {
-        Format::Png => decode_png(&raw_bytes),
+        Format::Png => decode_png(raw_bytes),
         Format::Rgba => {
             let w = cmd.width;
             let h = cmd.height;
             if w == 0 || h == 0 {
                 return Err("Missing width or height for raw RGBA");
             }
-            let expected_len = (w * h * 4) as usize;
+            let expected_len = rgba_buffer_len(w, h)?;
             if raw_bytes.len() < expected_len {
                 return Err("RGBA payload truncated");
             }
@@ -592,20 +923,41 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
             if w == 0 || h == 0 {
                 return Err("Missing width or height for raw RGB");
             }
-            let expected_len = (w * h * 3) as usize;
+            let rgba_len = rgba_buffer_len(w, h)?;
+            let expected_len = rgba_len / 4 * 3;
             if raw_bytes.len() < expected_len {
                 return Err("RGB payload truncated");
             }
-            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-            for chunk in raw_bytes[..expected_len].chunks_exact(3) {
-                rgba.push(chunk[0]);
-                rgba.push(chunk[1]);
-                rgba.push(chunk[2]);
-                rgba.push(255);
-            }
+            raw_bytes.truncate(expected_len);
+            let rgba = expand_rgb_in_place(raw_bytes, rgba_len / 4);
             Ok((w, h, rgba))
         },
     }
+}
+
+/// Refuse special/sensitive paths for file transmission even after symlink resolution.
+fn is_sensitive_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let proc_or_sys = s == "/proc" || s.starts_with("/proc/") || s == "/sys" || s.starts_with("/sys/");
+    let dev = s == "/dev" || (s.starts_with("/dev/") && !s.starts_with("/dev/shm/"));
+    proc_or_sys || dev
+}
+
+/// Only delete temporary files created in a known temp directory for the graphics protocol.
+fn temp_file_deletable(path: &Path) -> bool {
+    let Some(s) = path.to_str() else { return false };
+    if !s.contains("tty-graphics-protocol") {
+        return false;
+    }
+    let mut dirs: Vec<PathBuf> = vec![PathBuf::from("/tmp"), PathBuf::from("/dev/shm")];
+    if let Some(tmp) = std::env::var_os("TMPDIR") {
+        dirs.push(PathBuf::from(tmp));
+    }
+    dirs.push(std::env::temp_dir());
+    dirs.into_iter().any(|dir| {
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        path.starts_with(dir)
+    })
 }
 
 #[cfg(target_family = "unix")]
@@ -665,51 +1017,108 @@ fn read_shm(_name: &str, _hint_size: usize) -> Result<Vec<u8>, &'static str> {
     Err("Shared memory transport is not supported on this platform")
 }
 
-fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), &'static str> {
-    let decoder = png::Decoder::new(Cursor::new(bytes));
-    let mut reader = decoder.read_info().map_err(|_| "PNG header decode failed")?;
-    let mut buf = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).map_err(|_| "PNG frame decode failed")?;
-    let width = info.width;
-    let height = info.height;
+/// Validate image dimensions and return the size in bytes of an RGBA buffer.
+fn rgba_buffer_len(width: u32, height: u32) -> Result<usize, &'static str> {
+    if width == 0 || height == 0 {
+        return Err("Invalid image dimensions");
+    }
+    let len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or("Image dimensions too large")?;
+    if len > MAX_GRAPHICS_PAYLOAD_SIZE {
+        return Err("Image dimensions exceed maximum size");
+    }
+    Ok(len)
+}
 
-    let rgba = match info.color_type {
+/// Expand tightly packed RGB triplets to RGBA in-place, growing the buffer once.
+fn expand_rgb_in_place(mut buf: Vec<u8>, pixels: usize) -> Vec<u8> {
+    let rgba_len = pixels * 4;
+    buf.truncate(pixels * 3);
+    buf.resize(rgba_len, 255);
+    for i in (0..pixels).rev() {
+        let (s, d) = (i * 3, i * 4);
+        let (r, g, b) = (buf[s], buf[s + 1], buf[s + 2]);
+        buf[d] = r;
+        buf[d + 1] = g;
+        buf[d + 2] = b;
+        buf[d + 3] = 255;
+    }
+    buf
+}
+
+/// Expand tightly packed grayscale-alpha pairs to RGBA in-place.
+fn expand_gray_alpha_in_place(mut buf: Vec<u8>, pixels: usize) -> Vec<u8> {
+    let rgba_len = pixels * 4;
+    buf.truncate(pixels * 2);
+    buf.resize(rgba_len, 0);
+    for i in (0..pixels).rev() {
+        let (s, d) = (i * 2, i * 4);
+        let (gray, alpha) = (buf[s], buf[s + 1]);
+        buf[d] = gray;
+        buf[d + 1] = gray;
+        buf[d + 2] = gray;
+        buf[d + 3] = alpha;
+    }
+    buf
+}
+
+/// Expand single-channel grayscale bytes to RGBA in-place.
+fn expand_gray_in_place(mut buf: Vec<u8>, pixels: usize) -> Vec<u8> {
+    let rgba_len = pixels * 4;
+    buf.truncate(pixels);
+    buf.resize(rgba_len, 255);
+    for i in (0..pixels).rev() {
+        let gray = buf[i];
+        let d = i * 4;
+        buf[d] = gray;
+        buf[d + 1] = gray;
+        buf[d + 2] = gray;
+        buf[d + 3] = 255;
+    }
+    buf
+}
+
+fn decode_png(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), &'static str> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    // Expand palette/low bit-depth/tRNS images and downscale 16-bit samples to 8-bit.
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(|_| "PNG header decode failed")?;
+    let (width, height) = {
+        let info = reader.info();
+        (info.width, info.height)
+    };
+    let rgba_len = rgba_buffer_len(width, height)?;
+    let output_size = reader.output_buffer_size();
+    if output_size > rgba_len || output_size > MAX_GRAPHICS_PAYLOAD_SIZE {
+        return Err("PNG output exceeds maximum size");
+    }
+    let mut buf = vec![0; output_size];
+    let info = reader.next_frame(&mut buf).map_err(|_| "PNG frame decode failed")?;
+    let (info_width, info_height) = (info.width, info.height);
+    let color_type = info.color_type;
+    let buffer_size = info.buffer_size();
+    // Drop the decoder and compressed input buffer before expanding pixels.
+    drop(reader);
+    if info_width != width || info_height != height {
+        return Err("PNG dimensions changed between frames");
+    }
+    let pixels = (width as usize) * (height as usize);
+
+    let rgba = match color_type {
         png::ColorType::Rgba => {
-            buf.truncate(info.buffer_size());
+            buf.truncate(buffer_size);
             buf
         },
-        png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((width * height * 4) as usize);
-            for chunk in buf[..info.buffer_size()].chunks_exact(3) {
-                out.push(chunk[0]);
-                out.push(chunk[1]);
-                out.push(chunk[2]);
-                out.push(255);
-            }
-            out
-        },
-        png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity((width * height * 4) as usize);
-            for chunk in buf[..info.buffer_size()].chunks_exact(2) {
-                out.push(chunk[0]);
-                out.push(chunk[0]);
-                out.push(chunk[0]);
-                out.push(chunk[1]);
-            }
-            out
-        },
-        png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity((width * height * 4) as usize);
-            for &gray in &buf[..info.buffer_size()] {
-                out.push(gray);
-                out.push(gray);
-                out.push(gray);
-                out.push(255);
-            }
-            out
-        },
+        png::ColorType::Rgb => expand_rgb_in_place(buf, pixels),
+        png::ColorType::GrayscaleAlpha => expand_gray_alpha_in_place(buf, pixels),
+        png::ColorType::Grayscale => expand_gray_in_place(buf, pixels),
         png::ColorType::Indexed => return Err("Indexed PNG not supported"),
     };
+    if rgba.len() != rgba_len {
+        return Err("PNG decoded size mismatch");
+    }
 
     Ok((width, height, rgba))
 }
@@ -920,6 +1329,220 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_delete_lowercase_keeps_image_data() {
+        // OpenTUI/opencode places an image once, then deletes the placement with
+        // `d=i,i=N,p=P` on every relayout before placing it again. A lowercase selector
+        // must keep the pixel data or the later `a=p` fails with ENOENT.
+        let mut state = GraphicsState::new();
+        let transmit = GraphicsCommand::parse(b"a=t,f=32,s=1,v=1,i=1,q=2;AAAAAA==").unwrap();
+        state.process_command(transmit, Point::default(), 10.0, 20.0);
+
+        let place = GraphicsCommand::parse(b"a=p,i=1,p=7,c=2,r=1,q=2").unwrap();
+        state.process_command(place, Point::default(), 10.0, 20.0);
+        assert_eq!(state.placements().len(), 1);
+
+        let delete = GraphicsCommand::parse(b"a=d,d=i,i=1,p=7,q=2").unwrap();
+        state.process_command(delete, Point::default(), 10.0, 20.0);
+        assert!(state.images().contains_key(&1), "d=i must keep the image data");
+        assert_eq!(state.placements().len(), 0);
+
+        let replace = GraphicsCommand::parse(b"a=p,i=1,p=7,c=2,r=1,q=2").unwrap();
+        state.process_command(replace, Point::default(), 10.0, 20.0);
+        assert_eq!(state.placements().len(), 1, "a=p after d=i must place again");
+
+        let free = GraphicsCommand::parse(b"a=d,d=I,i=1,q=2").unwrap();
+        state.process_command(free, Point::default(), 10.0, 20.0);
+        assert!(!state.images().contains_key(&1), "d=I must free the image");
+        assert_eq!(state.placements().len(), 0);
+    }
+
+    #[test]
+    fn test_same_placement_id_replaces() {
+        let mut state = GraphicsState::new();
+        let transmit = GraphicsCommand::parse(b"a=t,f=32,s=1,v=1,i=1,q=2;AAAAAA==").unwrap();
+        state.process_command(transmit, Point::default(), 10.0, 20.0);
+
+        let first = GraphicsCommand::parse(b"a=p,i=1,p=7,c=2,r=1,q=2").unwrap();
+        state.process_command(first, Point::new(Line(0), Column(0)), 10.0, 20.0);
+        let moved = GraphicsCommand::parse(b"a=p,i=1,p=7,c=2,r=1,q=2").unwrap();
+        state.process_command(moved, Point::new(Line(5), Column(3)), 10.0, 20.0);
+
+        assert_eq!(state.placements().len(), 1, "same (image id, placement id) must replace");
+        assert_eq!(state.placements()[0].line, Line(5));
+        assert_eq!(state.placements()[0].column, Column(3));
+    }
+
+    #[test]
+    fn test_delete_all_lowercase_keeps_images() {
+        let mut state = GraphicsState::new();
+        let transmit = GraphicsCommand::parse(b"a=t,f=32,s=1,v=1,i=1,q=2;AAAAAA==").unwrap();
+        state.process_command(transmit, Point::default(), 10.0, 20.0);
+        let place = GraphicsCommand::parse(b"a=p,i=1,p=7,c=2,r=1,q=2").unwrap();
+        state.process_command(place, Point::default(), 10.0, 20.0);
+
+        let clear = GraphicsCommand::parse(b"a=d,d=a,q=2").unwrap();
+        state.process_command(clear, Point::default(), 10.0, 20.0);
+        assert!(state.images().contains_key(&1));
+        assert_eq!(state.placements().len(), 0);
+    }
+
+    #[test]
+    fn test_decode_png_16bit() {
+        // 2x1 RGBA 16-bit: red + half-transparent green, big-endian samples.
+        let mut png_data = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_data, 2, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Sixteen);
+            let mut w = enc.write_header().unwrap();
+            let samples: [u16; 8] = [0xFFFF, 0, 0, 0xFFFF, 0, 0xFFFF, 0, 0x8000];
+            let mut be = Vec::with_capacity(16);
+            for s in samples {
+                be.extend_from_slice(&s.to_be_bytes());
+            }
+            w.write_image_data(&be).unwrap();
+        }
+        let (w, h, rgba) = decode_png(png_data).expect("16-bit PNG must decode");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba.len(), 8);
+        // high byte of each 16-bit sample
+        assert_eq!(&rgba, &[255, 0, 0, 255, 0, 255, 0, 128]);
+    }
+
+    #[test]
+    fn test_delete_visible_and_cell_selectors() {
+        let mut state = GraphicsState::new();
+        for id in 1..=2u32 {
+            let transmit =
+                GraphicsCommand::parse(format!("a=t,f=32,s=1,v=1,i={id},q=2;AAAAAA==").as_bytes())
+                    .unwrap();
+            state.process_command(transmit, Point::default(), 10.0, 20.0);
+        }
+        let visible = GraphicsCommand::parse(b"a=p,i=1,p=1,c=2,r=2,q=2").unwrap();
+        state.process_command(visible, Point::new(Line(1), Column(1)), 10.0, 20.0);
+        let scrolled = GraphicsCommand::parse(b"a=p,i=2,p=1,c=2,r=2,q=2").unwrap();
+        state.process_command(scrolled, Point::new(Line(15), Column(1)), 10.0, 20.0);
+
+        state.set_viewport(0, 10);
+        let delete_visible = GraphicsCommand::parse(b"a=d,d=a,q=2").unwrap();
+        state.process_command(delete_visible, Point::default(), 10.0, 20.0);
+        assert_eq!(state.placements().len(), 1, "only visible placement should be deleted");
+        assert_eq!(state.placements()[0].image_id, 2);
+        assert!(state.images().contains_key(&1), "lowercase delete keeps image data");
+
+        // d=p deletes placements intersecting the 1-based cell specified by x,y.
+        let delete_cell = GraphicsCommand::parse(b"a=d,d=p,x=2,y=16,q=2").unwrap();
+        state.process_command(delete_cell, Point::default(), 10.0, 20.0);
+        assert!(state.placements().is_empty());
+    }
+
+    #[test]
+    fn test_virtual_placements_keyed_by_placement_id() {
+        let mut state = GraphicsState::new();
+        let transmit = GraphicsCommand::parse(b"a=t,f=32,s=1,v=1,i=1,q=2;AAAAAA==").unwrap();
+        state.process_command(transmit, Point::default(), 10.0, 20.0);
+        let place_a = GraphicsCommand::parse(b"a=p,i=1,p=3,c=2,r=1,U=1,q=2").unwrap();
+        let place_b = GraphicsCommand::parse(b"a=p,i=1,p=4,c=4,r=2,U=1,q=2").unwrap();
+        state.process_command(place_a, Point::default(), 10.0, 20.0);
+        state.process_command(place_b, Point::default(), 10.0, 20.0);
+        assert_eq!(state.virtual_placement(1, 3).unwrap().columns, 2);
+        assert_eq!(state.virtual_placement(1, 4).unwrap().columns, 4);
+        assert_eq!(state.virtual_placement(1, 0).unwrap().lines, 1);
+
+        let delete_placement = GraphicsCommand::parse(b"a=d,d=p,i=1,p=3,q=2").unwrap();
+        state.process_command(delete_placement, Point::default(), 10.0, 20.0);
+        assert!(state.virtual_placement(1, 3).is_some(), "d=p must not affect virtual placements");
+
+        let delete_image = GraphicsCommand::parse(b"a=d,d=i,i=1,p=4,q=2").unwrap();
+        state.process_command(delete_image, Point::default(), 10.0, 20.0);
+        assert!(state.virtual_placement(1, 4).is_none());
+        assert!(state.virtual_placement(1, 3).is_some());
+    }
+
+    #[test]
+    fn test_scroll_regions_and_clear() {
+        let mut state = GraphicsState::new();
+        for id in 1..=2u32 {
+            let transmit =
+                GraphicsCommand::parse(format!("a=t,f=32,s=1,v=1,i={id},q=2;AAAAAA==").as_bytes())
+                    .unwrap();
+            state.process_command(transmit, Point::default(), 10.0, 20.0);
+        }
+        let in_region = GraphicsCommand::parse(b"a=p,i=1,p=1,c=1,r=2,q=2").unwrap();
+        state.process_command(in_region, Point::new(Line(5), Column(0)), 10.0, 20.0);
+        let outside = GraphicsCommand::parse(b"a=p,i=2,p=1,c=1,r=2,q=2").unwrap();
+        state.process_command(outside, Point::new(Line(10), Column(0)), 10.0, 20.0);
+
+        state.scroll_up(Line(0), Line(8), 1, false);
+        assert_eq!(state.placements()[0].line, Line(4));
+        assert_eq!(state.placements()[1].line, Line(10));
+
+        state.scroll_down(Line(0), Line(8), 1, false);
+        assert_eq!(state.placements()[0].line, Line(5));
+        assert_eq!(state.placements()[1].line, Line(10));
+
+        state.clear();
+        assert!(state.images().is_empty());
+        assert!(state.placements().is_empty());
+        assert!(state.virtual_placements().is_empty());
+        assert_eq!(state.total_pixels_bytes, 0);
+    }
+
+    #[test]
+    fn test_placement_visible_with_negative_viewport_line() {
+        let mut p = ImagePlacement {
+            image_id: 1,
+            placement_id: 0,
+            line: Line(-2),
+            column: Column(0),
+            columns: 4,
+            lines: 5,
+            z_index: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+        };
+        assert!(placement_visible(&p, 0, 24), "partially visible above viewport");
+        p.line = Line(-5);
+        assert!(!placement_visible(&p, 0, 24));
+        p.line = Line(20);
+        assert!(placement_visible(&p, 0, 24), "partially visible below viewport");
+        p.line = Line(24);
+        assert!(!placement_visible(&p, 0, 24));
+        p.line = Line(0);
+        assert!(placement_visible(&p, 10, 24));
+    }
+
+    #[test]
+    fn test_file_medium_path_checks() {
+        assert!(is_sensitive_path(Path::new("/proc/self/environ")));
+        assert!(is_sensitive_path(Path::new("/sys/kernel/notes")));
+        assert!(is_sensitive_path(Path::new("/dev/zero")));
+        assert!(!is_sensitive_path(Path::new("/dev/shm/image.png")));
+        assert!(!is_sensitive_path(Path::new("/tmp/image.png")));
+        assert!(temp_file_deletable(Path::new("/tmp/tty-graphics-protocol-1.png")));
+        assert!(!temp_file_deletable(Path::new("/tmp/image.png")));
+        assert!(!temp_file_deletable(Path::new("/home/user/tty-graphics-protocol.png")));
+    }
+
+    #[test]
+    fn test_decode_png_low_bit_grayscale() {
+        let mut png_data = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_data, 2, 1);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::One);
+            let mut w = enc.write_header().unwrap();
+            // 2 pixels: black (0), white (1), packed MSB first.
+            w.write_image_data(&[0b0100_0000]).unwrap();
+        }
+        let (w, h, rgba) = decode_png(png_data).expect("1-bit grayscale PNG must decode");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba, vec![0, 0, 0, 255, 255, 255, 255, 255]);
+    }
+
+    #[test]
     fn test_parse_kitty_command() {
         let cmd = GraphicsCommand::parse(b"a=T,f=100,s=20,v=30,c=2,r=3;AAAA").unwrap();
         assert_eq!(cmd.action, Some(Action::TransmitAndDisplay));
@@ -987,13 +1610,19 @@ mod tests {
         // Put virtual placement
         let cmd_put = GraphicsCommand::parse(b"a=p,i=1,c=5,r=5,U=1").unwrap();
         let _ = state.process_command(cmd_put, Point::default(), 10.0, 20.0);
-        assert!(state.virtual_placements().contains_key(&1));
+        assert!(state.virtual_placements().contains_key(&(1, 0)));
 
-        // Delete all
-        let cmd_del = GraphicsCommand::parse(b"a=d,d=a").unwrap();
+        // Delete all placements: virtual placements keep the image data alive.
+        let cmd_del = GraphicsCommand::parse(b"a=d,d=A").unwrap();
         let _ = state.process_command(cmd_del, Point::default(), 10.0, 20.0);
-        assert!(state.images().is_empty());
+        assert!(state.images().contains_key(&1));
         assert!(state.placements().is_empty());
+        assert!(state.virtual_placements().contains_key(&(1, 0)));
+
+        // Deleting by image id frees the image and its virtual placements.
+        let cmd_del_id = GraphicsCommand::parse(b"a=d,d=I,i=1").unwrap();
+        let _ = state.process_command(cmd_del_id, Point::default(), 10.0, 20.0);
+        assert!(state.images().is_empty());
         assert!(state.virtual_placements().is_empty());
     }
 }

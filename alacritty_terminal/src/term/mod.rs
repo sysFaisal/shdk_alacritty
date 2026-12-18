@@ -326,8 +326,11 @@ pub struct Term<T> {
     /// Information about damaged cells.
     damage: TermDamageState,
 
-    /// Kitty graphics protocol state.
-    pub graphics: GraphicsState,
+    /// Kitty graphics protocol state for the active screen (shared cheaply with the renderer).
+    pub graphics: Arc<GraphicsState>,
+
+    /// Kitty graphics protocol state for the inactive screen buffer.
+    inactive_graphics: Arc<GraphicsState>,
 
     /// Pixel dimensions of a cell for graphics scaling.
     pub cell_width: f32,
@@ -342,6 +345,9 @@ pub struct Term<T> {
 pub struct Config {
     /// The maximum amount of scrolling history.
     pub scrolling_history: usize,
+
+    /// Maximum stored kitty graphics image memory in bytes.
+    pub graphics_memory_limit: usize,
 
     /// Default cursor style to reset the cursor to.
     pub default_cursor_style: CursorStyle,
@@ -364,7 +370,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            scrolling_history: 10000,
+            scrolling_history: 5000,
+            graphics_memory_limit: 64 * 1024 * 1024,
             semantic_escape_chars: SEMANTIC_ESCAPE_CHARS.to_owned(),
             default_cursor_style: Default::default(),
             vi_mode_cursor_style: Default::default(),
@@ -406,7 +413,10 @@ impl<T> Term<T> {
     {
         if let Some(cmd) = GraphicsCommand::parse(bytes) {
             let cursor = self.grid.cursor.point;
-            let (reply, advance) = self.graphics.process_command(
+            let display_offset = self.grid.display_offset();
+            let screen_lines = self.screen_lines();
+            Arc::make_mut(&mut self.graphics).set_viewport(display_offset, screen_lines);
+            let (reply, advance) = Arc::make_mut(&mut self.graphics).process_command(
                 cmd,
                 cursor,
                 self.cell_width,
@@ -416,16 +426,22 @@ impl<T> Term<T> {
                 self.event_proxy.send_event(Event::PtyWrite(reply));
             }
             if let Some((cols, lines, _)) = advance {
-                // Scroll if needed to fit the image, then move cursor.
+                // Kitty moves the cursor right by the placement width and down by its height,
+                // scrolling when that would move it past the bottom of the screen.
                 let screen_lines = self.screen_lines();
-                let last_row = cursor.line.0 + (lines as i32).saturating_sub(1);
-                let overflow = last_row - (screen_lines as i32 - 1);
-                if overflow > 0 {
-                    self.scroll_up(overflow as usize);
+                let lines_i32 = i32::try_from(lines).unwrap_or(i32::MAX);
+                let desired_line = cursor.line.0.saturating_add(lines_i32);
+                let bottom = screen_lines as i32 - 1;
+                let overflow = desired_line.saturating_sub(bottom).max(0) as usize;
+                let region_lines = (self.scroll_region.end - self.scroll_region.start).0.max(0) as usize;
+                let scroll_lines = overflow.min(region_lines);
+                if scroll_lines > 0 {
+                    self.scroll_up(scroll_lines);
                 }
-                let target_col = cursor.column.0 + cols;
-                let target_line = (cursor.line.0 + (lines as i32).saturating_sub(1))
-                    .min(screen_lines as i32 - 1);
+                let target_line = desired_line
+                    .saturating_sub(scroll_lines.min(i32::MAX as usize) as i32)
+                    .min(bottom);
+                let target_col = cursor.column.0.saturating_add(cols);
                 self.goto(target_line, target_col);
             }
             self.mark_fully_damaged();
@@ -474,7 +490,12 @@ impl<T> Term<T> {
             scroll_region,
             event_proxy,
             damage,
-            graphics: GraphicsState::new(),
+            graphics: {
+                let mut graphics = GraphicsState::new();
+                graphics.set_memory_limit(config.graphics_memory_limit);
+                Arc::new(graphics)
+            },
+            inactive_graphics: Arc::new(GraphicsState::new()),
             cell_width: 10.0,
             cell_height: 20.0,
             config,
@@ -771,6 +792,14 @@ impl<T> Term<T> {
 
             // Reset alternate screen contents.
             self.inactive_grid.reset_region(..);
+
+            // Alt screen starts with no images; primary graphics stay dormant.
+            mem::swap(&mut self.graphics, &mut self.inactive_graphics);
+            Arc::make_mut(&mut self.graphics).clear();
+        } else {
+            // Restore primary graphics and discard the alt screen's images.
+            mem::swap(&mut self.graphics, &mut self.inactive_graphics);
+            Arc::make_mut(&mut self.inactive_graphics).clear();
         }
 
         mem::swap(&mut self.keyboard_mode_stack, &mut self.inactive_keyboard_mode_stack);
@@ -809,6 +838,8 @@ impl<T> Term<T> {
 
         // Scroll between origin and bottom
         self.grid.scroll_down(&region, lines);
+        let full_screen = region.start <= Line(0) && region.end >= Line(self.screen_lines() as i32);
+        Arc::make_mut(&mut self.graphics).scroll_down(region.start, region.end, lines, full_screen);
         self.mark_fully_damaged();
     }
 
@@ -828,7 +859,8 @@ impl<T> Term<T> {
         self.selection = self.selection.take().and_then(|s| s.rotate(self, &region, lines as i32));
 
         self.grid.scroll_up(&region, lines);
-        self.graphics.scroll(lines);
+        let full_screen = region.start <= Line(0) && region.end >= Line(self.screen_lines() as i32);
+        Arc::make_mut(&mut self.graphics).scroll_up(region.start, region.end, lines, full_screen);
 
         // Scroll vi mode cursor.
         let viewport_top = Line(-(self.grid.display_offset() as i32));
@@ -850,6 +882,7 @@ impl<T> Term<T> {
 
         // Clear grid.
         self.grid.reset_region(..);
+        Arc::make_mut(&mut self.graphics).clear();
         self.mark_fully_damaged();
     }
 
@@ -1852,6 +1885,7 @@ impl<T: EventListener> Handler for Term<T> {
                 }
 
                 self.selection = None;
+                Arc::make_mut(&mut self.graphics).clear();
             },
             ansi::ClearMode::Saved if self.history_size() > 0 => {
                 self.grid.clear_history();
@@ -1891,6 +1925,8 @@ impl<T: EventListener> Handler for Term<T> {
         self.cursor_style = None;
         self.grid.reset();
         self.inactive_grid.reset();
+        Arc::make_mut(&mut self.graphics).clear();
+        Arc::make_mut(&mut self.inactive_graphics).clear();
         self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
         self.tabs = TabStops::new(self.columns());
         self.title_stack = Vec::new();

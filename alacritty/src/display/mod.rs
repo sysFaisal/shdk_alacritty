@@ -27,7 +27,7 @@ use crossfont::{Rasterize, Rasterizer, Size as FontSize};
 use unicode_width::UnicodeWidthChar;
 
 use alacritty_terminal::event::{EventListener, OnResize, WindowSize};
-use alacritty_terminal::graphics::{PlaceholderTile, diacritic_to_num};
+use alacritty_terminal::graphics::{PlaceholderTile, diacritic_to_num, placement_visible};
 use alacritty_terminal::grid::Dimensions as TermDimensions;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::selection::Selection;
@@ -45,7 +45,7 @@ use crate::config::window::Dimensions;
 use crate::config::window::StartupMode;
 use crate::display::bell::VisualBell;
 use crate::display::color::{List, Rgb};
-use crate::display::content::{RenderableContent, RenderableCursor};
+use crate::display::content::{RenderableCell, RenderableContent, RenderableCursor};
 use crate::display::cursor::{CursorTrailState, IntoRects};
 use crate::display::damage::{DamageTracker, damage_y_to_viewport_y};
 use crate::display::hint::{HintMatch, HintState};
@@ -400,6 +400,11 @@ pub struct Display {
 
     glyph_cache: GlyphCache,
     meter: Meter,
+
+    // Reused per-frame scratch buffers to avoid allocation churn.
+    grid_cells: Vec<RenderableCell>,
+    under_text_rects: Vec<(i32, i32, i32, i32)>,
+    placeholder_tiles: Vec<PlaceholderTile>,
 }
 
 impl Display {
@@ -543,6 +548,9 @@ impl Display {
             cursor_hidden: Default::default(),
             meter: Default::default(),
             ime: Default::default(),
+            grid_cells: Vec::new(),
+            under_text_rects: Vec::new(),
+            placeholder_tiles: Vec::new(),
         })
     }
 
@@ -786,8 +794,9 @@ impl Display {
         search_state: &mut SearchState,
     ) {
         // Collect renderable content before the terminal is dropped.
+        let mut grid_cells = std::mem::take(&mut self.grid_cells);
+        grid_cells.clear();
         let mut content = RenderableContent::new(config, self, &terminal, search_state);
-        let mut grid_cells = Vec::new();
         for cell in &mut content {
             grid_cells.push(cell);
         }
@@ -818,14 +827,49 @@ impl Display {
 
         let graphics = terminal.graphics.clone();
 
+        // Kitty z-order: placements with z < 0 must be visible above cell backgrounds
+        // but below text. Since the image UnderText pass runs before the grid bg pass,
+        // cells covered by such placements get their background suppressed here.
+        let mut under_text_rects = std::mem::take(&mut self.under_text_rects);
+        under_text_rects.clear();
+        under_text_rects.extend(
+            graphics
+                .placements()
+                .iter()
+                .filter(|p| p.z_index < 0)
+                .filter(|p| placement_visible(p, display_offset, size_info.screen_lines()))
+                .map(|p| {
+                    (
+                        p.line.0 + display_offset as i32,
+                        p.column.0 as i32,
+                        p.lines as i32,
+                        p.columns as i32,
+                    )
+                }),
+        );
+        if !under_text_rects.is_empty() {
+            let cursor_viewport = term::point_to_viewport(display_offset, cursor_point);
+            for cell in &mut grid_cells {
+                if Some(cell.point) == cursor_viewport {
+                    continue;
+                }
+                for &(line, col, lines, cols) in &under_text_rects {
+                    let (cl, cc) = (cell.point.line as i32, cell.point.column.0 as i32);
+                    if cl >= line && cl < line + lines && cc >= col && cc < col + cols {
+                        cell.bg_alpha = 0.0;
+                        break;
+                    }
+                }
+            }
+        }
+        self.under_text_rects = under_text_rects;
+
         // Drop terminal as early as possible to free lock.
         drop(terminal);
 
         for placement in graphics.placements() {
-            let viewport_line = placement.line.0 + display_offset as i32;
-            if viewport_line + (placement.lines as i32) > 0
-                && (viewport_line as usize) < size_info.screen_lines()
-            {
+            if placement_visible(placement, display_offset, size_info.screen_lines()) {
+                let viewport_line = placement.line.0 + display_offset as i32;
                 let x = size_info.padding_x() + placement.column.0 as f32 * size_info.cell_width();
                 let y = size_info.padding_y() + viewport_line as f32 * size_info.cell_height();
                 let w = placement.columns as f32 * size_info.cell_width();
@@ -868,71 +912,69 @@ impl Display {
         let has_highlighted_hint =
             self.highlighted_hint.is_some() || self.vi_highlighted_hint.is_some();
 
-        let mut placeholder_tiles = Vec::new();
-        let mut prev_tile: Option<(u32, usize, usize, usize)> = None;
+        let mut placeholder_tiles = std::mem::take(&mut self.placeholder_tiles);
+        placeholder_tiles.clear();
+        // (image_id, placement_id, viewport_line, row, col) of the previous placeholder cell.
+        let mut prev_tile: Option<(u32, u32, usize, usize, usize)> = None;
 
         for cell in &mut grid_cells {
-            if cell.character == '\u{10EEEE}' {
-                let mut image_id =
-                    ((cell.fg.r as u32) << 16) | ((cell.fg.g as u32) << 8) | (cell.fg.b as u32);
-                let (row, col) = if let Some(zerowidth) =
-                    cell.extra.as_ref().and_then(|e| e.zerowidth.as_ref())
-                {
-                    if let Some(&c) = zerowidth.get(2) {
-                        if let Some(msb) = diacritic_to_num(c as u32) {
-                            image_id |= (msb as u32) << 24;
-                        }
-                    }
-                    let r = zerowidth.first().and_then(|&c| diacritic_to_num(c as u32));
-                    let c = zerowidth.get(1).and_then(|&c| diacritic_to_num(c as u32));
-                    match (r, c) {
-                        (Some(r), Some(c)) => (r, c),
-                        (Some(r), None) => {
-                            let c = if let Some((p_id, p_line, _, p_col)) = prev_tile {
-                                if p_id == image_id && p_line == cell.point.line {
-                                    p_col + 1
-                                } else {
-                                    0
-                                }
-                            } else {
-                                0
-                            };
-                            (r, c)
-                        },
-                        (None, _) => {
-                            if let Some((p_id, p_line, p_row, p_col)) = prev_tile {
-                                if p_id == image_id && p_line == cell.point.line {
-                                    (p_row, p_col + 1)
-                                } else {
-                                    (0, 0)
-                                }
-                            } else {
-                                (0, 0)
-                            }
-                        },
-                    }
-                } else if let Some((p_id, p_line, p_row, p_col)) = prev_tile {
-                    if p_id == image_id && p_line == cell.point.line {
-                        (p_row, p_col + 1)
-                    } else {
-                        (0, 0)
-                    }
-                } else {
-                    (0, 0)
-                };
-
-                prev_tile = Some((image_id, cell.point.line, row, col));
-                placeholder_tiles.push(PlaceholderTile {
-                    point: cell.point,
-                    image_id,
-                    row,
-                    col,
-                });
-
-                // Suppress character glyph and diacritics so FreeType doesn't draw '■'
-                cell.character = ' ';
-                cell.extra = None;
+            if cell.character != '\u{10EEEE}' {
+                continue;
             }
+            let low_id =
+                ((cell.fg.r as u32) << 16) | ((cell.fg.g as u32) << 8) | (cell.fg.b as u32);
+            let placement_id = cell.underline_color.map_or(0, |c| {
+                ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32)
+            });
+            let zerowidth = cell.extra.as_ref().and_then(|e| e.zerowidth.as_ref());
+            let r = zerowidth.and_then(|z| z.first()).and_then(|&c| diacritic_to_num(c as u32));
+            let c = zerowidth.and_then(|z| z.get(1)).and_then(|&c| diacritic_to_num(c as u32));
+            let msb = zerowidth.and_then(|z| z.get(2)).and_then(|&c| diacritic_to_num(c as u32));
+
+            let prev_left = prev_tile.filter(|&(pid, pplace, pline, _, pcol)| {
+                pid & 0x00FF_FFFF == low_id
+                    && pplace == placement_id
+                    && pline == cell.point.line
+                    && pcol + 1 == cell.point.column.0
+            });
+            let msb_val = match msb {
+                Some(msb) => msb as u32,
+                None => prev_left.map_or(0, |(pid, ..)| pid >> 24),
+            };
+            let image_id = low_id | (msb_val << 24);
+
+            let prev_same = prev_tile.filter(|&(pid, pplace, pline, _, pcol)| {
+                pid == image_id
+                    && pplace == placement_id
+                    && pline == cell.point.line
+                    && pcol + 1 == cell.point.column.0
+            });
+            let (row, col) = match (r, c) {
+                (Some(row), Some(col)) => (row, col),
+                (Some(row), None) => {
+                    (row, prev_same.map_or(0, |(_, _, _, _, pcol)| pcol + 1))
+                },
+                (None, Some(col)) => {
+                    (prev_same.map_or(0, |(_, _, _, prow, _)| prow), col)
+                },
+                (None, None) => match prev_same {
+                    Some((_, _, _, prow, pcol)) => (prow, pcol + 1),
+                    None => (0, 0),
+                },
+            };
+
+            prev_tile = Some((image_id, placement_id, cell.point.line, row, col));
+            placeholder_tiles.push(PlaceholderTile {
+                point: cell.point,
+                image_id,
+                placement_id,
+                row,
+                col,
+            });
+
+            // Suppress character glyph and diacritics so FreeType doesn't draw '■'
+            cell.character = ' ';
+            cell.extra = None;
         }
 
         self.renderer.draw_images(
@@ -956,7 +998,7 @@ impl Display {
             let vi_highlighted_hint = &self.vi_highlighted_hint;
             let damage_tracker = &mut self.damage_tracker;
 
-            let cells = grid_cells.into_iter().map(|mut cell| {
+            let cells = grid_cells.drain(..).map(|mut cell| {
                 // Underline hints hovered by mouse or vi mode cursor.
                 if has_highlighted_hint {
                     let point = term::viewport_to_point(display_offset, cell.point);
@@ -978,6 +1020,7 @@ impl Display {
             });
             self.renderer.draw_cells(&size_info, glyph_cache, cells);
         }
+        self.grid_cells = grid_cells;
 
         self.renderer.draw_images(
             &size_info,
@@ -986,6 +1029,7 @@ impl Display {
             &placeholder_tiles,
             ImageZPass::OverText,
         );
+        self.placeholder_tiles = placeholder_tiles;
 
         if config.cursor.trail.enabled {
             let trail = self.cursor_trail.update(

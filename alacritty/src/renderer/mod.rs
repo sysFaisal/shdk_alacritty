@@ -12,7 +12,7 @@ use glutin::display::{GetGlDisplay, GlDisplay};
 use log::{LevelFilter, debug, info};
 use unicode_width::UnicodeWidthChar;
 
-use alacritty_terminal::graphics::{GraphicsState, PlaceholderTile};
+use alacritty_terminal::graphics::{GraphicsState, PlaceholderTile, placement_visible};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::Point;
 use alacritty_terminal::term::cell::Flags;
@@ -209,7 +209,11 @@ impl Renderer {
         tiles: &[PlaceholderTile],
         z_pass: ImageZPass,
     ) {
-        if graphics.placements().is_empty() && tiles.is_empty() && graphics.images().is_empty() {
+        if graphics.placements().is_empty()
+            && tiles.is_empty()
+            && graphics.images().is_empty()
+            && self.image_renderer.textures.is_empty()
+        {
             return;
         }
 
@@ -279,6 +283,7 @@ impl Renderer {
                 fg,
                 bg,
                 underline: fg,
+                underline_color: None,
             })
         });
 
@@ -525,6 +530,25 @@ fn append_quad(
     ]);
 }
 
+/// Intersect the placement source rectangle with the image bounds.
+fn crop_rect(
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    img_w: u32,
+    img_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if img_w == 0 || img_h == 0 || src_x >= img_w || src_y >= img_h {
+        return None;
+    }
+    let max_w = img_w - src_x;
+    let max_h = img_h - src_y;
+    let w = if src_w > 0 { src_w.min(max_w) } else { max_w }.max(1);
+    let h = if src_h > 0 { src_h.min(max_h) } else { max_h }.max(1);
+    Some((src_x, src_y, w, h))
+}
+
 const IMAGE_SHADER_V: &str = include_str!("../../res/image.v.glsl");
 const IMAGE_SHADER_F: &str = include_str!("../../res/image.f.glsl");
 
@@ -534,10 +558,29 @@ struct ImageRenderer {
     vao: gl::types::GLuint,
     vbo: gl::types::GLuint,
     textures: HashMap<u32, (gl::types::GLuint, u64)>,
-    batch_buffers: HashMap<gl::types::GLuint, Vec<f32>>,
+    // Draw-order batches: a new batch starts whenever the texture changes so
+    // quads across textures are drawn in strict z-index order.
+    batch_buffers: Vec<(gl::types::GLuint, Vec<f32>)>,
+    // Reused per-frame scratch buffers to avoid allocation churn.
+    needed_images: HashSet<u32>,
+    placement_order: Vec<usize>,
 }
 
 impl ImageRenderer {
+    /// Append to the current batch only if it uses the same texture; otherwise
+    /// start a new draw batch to preserve z-ordering.
+    fn batch_buffer_for(
+        buffers: &mut Vec<(gl::types::GLuint, Vec<f32>)>,
+        tex: gl::types::GLuint,
+    ) -> &mut Vec<f32> {
+        if buffers.last().is_some_and(|(t, _)| *t == tex) {
+            &mut buffers.last_mut().expect("checked non-empty").1
+        } else {
+            buffers.push((tex, Vec::new()));
+            &mut buffers.last_mut().expect("just pushed").1
+        }
+    }
+
     fn new(version: ShaderVersion) -> Result<Self, ShaderError> {
         let program = ShaderProgram::new(version, None, IMAGE_SHADER_V, IMAGE_SHADER_F)?;
         let (mut vao, mut vbo) = (0, 0);
@@ -575,7 +618,9 @@ impl ImageRenderer {
             vao,
             vbo,
             textures: HashMap::new(),
-            batch_buffers: HashMap::new(),
+            batch_buffers: Vec::new(),
+            needed_images: HashSet::new(),
+            placement_order: Vec::new(),
         })
     }
 
@@ -587,10 +632,6 @@ impl ImageRenderer {
         tiles: &[PlaceholderTile],
         z_pass: ImageZPass,
     ) {
-        if graphics.placements().is_empty() && tiles.is_empty() && graphics.images().is_empty() {
-            return;
-        }
-
         unsafe {
             // 1. Remove deleted textures
             self.textures.retain(|id, (tex, _)| {
@@ -602,39 +643,32 @@ impl ImageRenderer {
                 }
             });
 
-            // 2. Identify visible images in this pass and upload only their textures (Lazy VRAM Upload)
-            let mut needed_images = HashSet::new();
-
-            // Direct placements matching z_pass
+            // 2. Identify all images visible this frame (both z passes share one upload set)
+            // and evict textures that are no longer visible to keep VRAM bounded.
+            self.needed_images.clear();
             for placement in graphics.placements() {
-                let matches_z = match z_pass {
-                    ImageZPass::UnderText => placement.z_index < 0,
-                    ImageZPass::OverText => placement.z_index >= 0,
-                };
-                if !matches_z {
-                    continue;
-                }
-
-                let viewport_line = placement.line.0 + display_offset as i32;
-                if viewport_line + (placement.lines as i32) > 0
-                    && (viewport_line as usize) < size_info.screen_lines()
-                {
-                    needed_images.insert(placement.image_id);
+                if placement_visible(placement, display_offset, size_info.screen_lines()) {
+                    self.needed_images.insert(placement.image_id);
                 }
             }
-
-            // Placeholder tiles only render on OverText pass
-            if z_pass == ImageZPass::OverText {
-                for tile in tiles {
-                    needed_images.insert(tile.image_id);
-                }
+            for tile in tiles {
+                self.needed_images.insert(tile.image_id);
             }
 
-            if needed_images.is_empty() {
+            self.textures.retain(|id, (tex, _)| {
+                if self.needed_images.contains(id) {
+                    true
+                } else {
+                    gl::DeleteTextures(1, tex);
+                    false
+                }
+            });
+
+            if self.needed_images.is_empty() {
                 return;
             }
 
-            for id in &needed_images {
+            for id in &self.needed_images {
                 let Some(img) = graphics.images().get(id) else { continue };
                 match self.textures.get_mut(id) {
                     Some((tex, version)) => {
@@ -697,12 +731,19 @@ impl ImageRenderer {
             }
 
             // 3. Clear batch buffers
-            for buf in self.batch_buffers.values_mut() {
-                buf.clear();
-            }
+            self.batch_buffers.clear();
 
-            // 4. Batch direct placements
-            for placement in graphics.placements() {
+            // 4. Batch direct placements (sorted by z so higher z quads draw
+            // on top even across different textures)
+            self.placement_order.clear();
+            self.placement_order.extend(0..graphics.placements().len());
+            let placements = graphics.placements();
+            self.placement_order.sort_by_key(|&i| {
+                let p = &placements[i];
+                (p.z_index, p.image_id)
+            });
+            for &i in &self.placement_order {
+                let placement = &placements[i];
                 let matches_z = match z_pass {
                     ImageZPass::UnderText => placement.z_index < 0,
                     ImageZPass::OverText => placement.z_index >= 0,
@@ -714,12 +755,10 @@ impl ImageRenderer {
                 let Some(&(tex, _)) = self.textures.get(&placement.image_id) else { continue };
                 let Some(img) = graphics.images().get(&placement.image_id) else { continue };
 
-                let viewport_line = placement.line.0 + display_offset as i32;
-                if viewport_line + (placement.lines as i32) <= 0
-                    || viewport_line as usize >= size_info.screen_lines()
-                {
+                if !placement_visible(placement, display_offset, size_info.screen_lines()) {
                     continue;
                 }
+                let viewport_line = placement.line.0 + display_offset as i32;
 
                 let x = size_info.padding_x() + placement.column.0 as f32 * size_info.cell_width();
                 let y = size_info.padding_y() + viewport_line as f32 * size_info.cell_height();
@@ -731,23 +770,25 @@ impl ImageRenderer {
                 let top_ndc = 1.0 - (y / size_info.height()) * 2.0;
                 let bottom_ndc = 1.0 - ((y + h) / size_info.height()) * 2.0;
 
-                let src_w = if placement.src_w > 0 {
-                    placement.src_w
-                } else {
-                    img.width.saturating_sub(placement.src_x).max(1)
-                };
-                let src_h = if placement.src_h > 0 {
-                    placement.src_h
-                } else {
-                    img.height.saturating_sub(placement.src_y).max(1)
+                let Some((src_x, src_y, src_w, src_h)) = crop_rect(
+                    placement.src_x,
+                    placement.src_y,
+                    placement.src_w,
+                    placement.src_h,
+                    img.width,
+                    img.height,
+                ) else {
+                    continue;
                 };
 
-                let u0 = placement.src_x as f32 / img.width.max(1) as f32;
-                let v0 = placement.src_y as f32 / img.height.max(1) as f32;
-                let u1 = (placement.src_x + src_w) as f32 / img.width.max(1) as f32;
-                let v1 = (placement.src_y + src_h) as f32 / img.height.max(1) as f32;
+                let img_w = img.width.max(1) as f32;
+                let img_h = img.height.max(1) as f32;
+                let u0 = src_x as f32 / img_w;
+                let v0 = src_y as f32 / img_h;
+                let u1 = (src_x + src_w) as f32 / img_w;
+                let v1 = (src_y + src_h) as f32 / img_h;
 
-                let buf = self.batch_buffers.entry(tex).or_default();
+                let buf = ImageRenderer::batch_buffer_for(&mut self.batch_buffers, tex);
                 append_quad(buf, left_ndc, top_ndc, right_ndc, bottom_ndc, u0, v0, u1, v1);
             }
 
@@ -755,7 +796,7 @@ impl ImageRenderer {
             if z_pass == ImageZPass::OverText {
                 for tile in tiles {
                     let Some(&(tex, _)) = self.textures.get(&tile.image_id) else { continue };
-                    let vp = graphics.virtual_placements().get(&tile.image_id);
+                    let vp = graphics.virtual_placement(tile.image_id, tile.placement_id);
                     let total_cols = vp.map_or(1, |v| v.columns.max(1));
                     let total_lines = vp.map_or(1, |v| v.lines.max(1));
 
@@ -776,7 +817,7 @@ impl ImageRenderer {
                     let top_ndc = 1.0 - (y / size_info.height()) * 2.0;
                     let bottom_ndc = 1.0 - ((y + h) / size_info.height()) * 2.0;
 
-                    let buf = self.batch_buffers.entry(tex).or_default();
+                    let buf = ImageRenderer::batch_buffer_for(&mut self.batch_buffers, tex);
                     append_quad(buf, left_ndc, top_ndc, right_ndc, bottom_ndc, u0, v0, u1, v1);
                 }
             }
@@ -789,11 +830,11 @@ impl ImageRenderer {
             gl::BindVertexArray(self.vao);
             gl::BindBuffer(gl::ARRAY_BUFFER, self.vbo);
 
-            for (&tex, vertices) in &self.batch_buffers {
+            for (tex, vertices) in &self.batch_buffers {
                 if vertices.is_empty() {
                     continue;
                 }
-                gl::BindTexture(gl::TEXTURE_2D, tex);
+                gl::BindTexture(gl::TEXTURE_2D, *tex);
                 gl::BufferData(
                     gl::ARRAY_BUFFER,
                     (vertices.len() * std::mem::size_of::<f32>()) as isize,
@@ -873,4 +914,19 @@ extern "system" fn gl_debug_log(
 ) {
     let msg = unsafe { CStr::from_ptr(msg).to_string_lossy() };
     debug!("[gl_render] {msg}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crop_rect;
+
+    #[test]
+    fn crop_rect_clamps_to_image_bounds() {
+        assert_eq!(crop_rect(0, 0, 0, 0, 100, 50), Some((0, 0, 100, 50)));
+        assert_eq!(crop_rect(80, 40, 50, 50, 100, 50), Some((80, 40, 20, 10)));
+        assert_eq!(crop_rect(100, 0, 10, 10, 100, 50), None);
+        assert_eq!(crop_rect(0, 50, 0, 0, 100, 50), None);
+        assert_eq!(crop_rect(u32::MAX, u32::MAX, u32::MAX, u32::MAX, 10, 10), None);
+        assert_eq!(crop_rect(0, 0, u32::MAX, u32::MAX, 10, 10), Some((0, 0, 10, 10)));
+    }
 }
