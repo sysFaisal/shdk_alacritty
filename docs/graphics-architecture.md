@@ -98,13 +98,13 @@ Row and column indexing in Kitty's Unicode placeholder protocol uses combining d
 
 ### B. Lazy GPU VRAM Texture Upload
 - **Problem:** Eagerly uploading every stored image to GPU VRAM caused unbounded texture memory usage when scrolling or loading multiple files in Yazi.
-- **Solution:** Only textures for images currently visible in the active viewport (or referenced by current placeholder tiles) are uploaded to OpenGL VRAM. Offscreen images remain in host RAM until needed.
+- **Solution:** Only textures for images currently visible in the active viewport (or referenced by current placeholder tiles) are uploaded to OpenGL VRAM. Offscreen images remain in host RAM until needed, and GPU textures for images that leave the viewport are deleted.
 
 ### C. Z-Index Layering (UnderText vs OverText Passes)
 - Kitty protocol specifies that images with `z_index < 0` must render underneath terminal text, while `z_index >= 0` render above text.
 - `Renderer::draw_images` runs in two passes: `ImageZPass::UnderText` (before `draw_cells`) and `ImageZPass::OverText` (after `draw_cells`), ensuring accurate visual stacking.
 
-### D. LRU Memory Cap & Parser Safeguards
+### D. Memory Cap & Parser Safeguards
 - A 64MB configurable soft memory cap (`[graphics] memory_limit`, in MiB) with oldest-unreferenced-image eviction prevents unbounded RAM growth in `GraphicsState` (referenced images are never evicted, even above the cap).
 - `GraphicsStreamParser` enforces a 128MB maximum payload buffer to guard against malformed or unterminated escape sequences.
 - Cursor trail delta time (`dt`) is clamped between 1ms and 50ms to eliminate visual spikes during background tab switching.
