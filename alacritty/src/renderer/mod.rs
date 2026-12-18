@@ -525,6 +525,25 @@ fn append_quad(
     ]);
 }
 
+/// Intersect the placement source rectangle with the image bounds.
+fn crop_rect(
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    img_w: u32,
+    img_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if img_w == 0 || img_h == 0 || src_x >= img_w || src_y >= img_h {
+        return None;
+    }
+    let max_w = img_w - src_x;
+    let max_h = img_h - src_y;
+    let w = if src_w > 0 { src_w.min(max_w) } else { max_w }.max(1);
+    let h = if src_h > 0 { src_h.min(max_h) } else { max_h }.max(1);
+    Some((src_x, src_y, w, h))
+}
+
 const IMAGE_SHADER_V: &str = include_str!("../../res/image.v.glsl");
 const IMAGE_SHADER_F: &str = include_str!("../../res/image.f.glsl");
 
@@ -748,21 +767,23 @@ impl ImageRenderer {
                 let top_ndc = 1.0 - (y / size_info.height()) * 2.0;
                 let bottom_ndc = 1.0 - ((y + h) / size_info.height()) * 2.0;
 
-                let src_w = if placement.src_w > 0 {
-                    placement.src_w
-                } else {
-                    img.width.saturating_sub(placement.src_x).max(1)
-                };
-                let src_h = if placement.src_h > 0 {
-                    placement.src_h
-                } else {
-                    img.height.saturating_sub(placement.src_y).max(1)
+                let Some((src_x, src_y, src_w, src_h)) = crop_rect(
+                    placement.src_x,
+                    placement.src_y,
+                    placement.src_w,
+                    placement.src_h,
+                    img.width,
+                    img.height,
+                ) else {
+                    continue;
                 };
 
-                let u0 = placement.src_x as f32 / img.width.max(1) as f32;
-                let v0 = placement.src_y as f32 / img.height.max(1) as f32;
-                let u1 = (placement.src_x + src_w) as f32 / img.width.max(1) as f32;
-                let v1 = (placement.src_y + src_h) as f32 / img.height.max(1) as f32;
+                let img_w = img.width.max(1) as f32;
+                let img_h = img.height.max(1) as f32;
+                let u0 = src_x as f32 / img_w;
+                let v0 = src_y as f32 / img_h;
+                let u1 = (src_x + src_w) as f32 / img_w;
+                let v1 = (src_y + src_h) as f32 / img_h;
 
                 let buf = ImageRenderer::batch_buffer_for(&mut self.batch_buffers, tex);
                 append_quad(buf, left_ndc, top_ndc, right_ndc, bottom_ndc, u0, v0, u1, v1);
@@ -890,4 +911,19 @@ extern "system" fn gl_debug_log(
 ) {
     let msg = unsafe { CStr::from_ptr(msg).to_string_lossy() };
     debug!("[gl_render] {msg}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crop_rect;
+
+    #[test]
+    fn crop_rect_clamps_to_image_bounds() {
+        assert_eq!(crop_rect(0, 0, 0, 0, 100, 50), Some((0, 0, 100, 50)));
+        assert_eq!(crop_rect(80, 40, 50, 50, 100, 50), Some((80, 40, 20, 10)));
+        assert_eq!(crop_rect(100, 0, 10, 10, 100, 50), None);
+        assert_eq!(crop_rect(0, 50, 0, 0, 100, 50), None);
+        assert_eq!(crop_rect(u32::MAX, u32::MAX, u32::MAX, u32::MAX, 10, 10), None);
+        assert_eq!(crop_rect(0, 0, u32::MAX, u32::MAX, 10, 10), Some((0, 0, 10, 10)));
+    }
 }
