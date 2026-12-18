@@ -333,6 +333,18 @@ impl GraphicsState {
 
         // Handle chunking
         if cmd.more {
+            let current_len = self.chunk_buffer.as_ref().map_or(0, |buf| buf.payload.len());
+            let total_len = current_len.saturating_add(cmd.payload.len());
+            if total_len > MAX_GRAPHICS_PAYLOAD_SIZE {
+                let id = self.chunk_buffer.as_ref().map_or(cmd.id, |buf| buf.id);
+                self.chunk_buffer = None;
+                let reply = if id > 0 && cmd.quiet < 2 {
+                    Some(format!("\x1b_Gi={id};EINVAL: payload too large\x1b\\"))
+                } else {
+                    None
+                };
+                return (reply, None);
+            }
             if let Some(buf) = &mut self.chunk_buffer {
                 buf.payload.extend_from_slice(&cmd.payload);
             } else {
@@ -804,7 +816,6 @@ fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), &'static str> {
             out
         },
         png::ColorType::Indexed => return Err("Indexed PNG not supported"),
-        _ => return Err("Unsupported PNG color type"),
     };
     if rgba.len() != rgba_len {
         return Err("PNG decoded size mismatch");
