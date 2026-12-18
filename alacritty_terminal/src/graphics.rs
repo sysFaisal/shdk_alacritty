@@ -223,7 +223,7 @@ pub struct PlaceholderTile {
 }
 
 pub const MAX_GRAPHICS_PAYLOAD_SIZE: usize = 128 * 1024 * 1024; // 128 MB
-pub const MAX_STORED_IMAGE_BYTES: usize = 256 * 1024 * 1024; // 256 MB LRU image memory cap
+pub const MAX_STORED_IMAGE_BYTES: usize = 64 * 1024 * 1024; // default stored image memory cap
 
 /// State tracking images, placements, and chunked transfer buffers.
 #[derive(Default, Debug, Clone)]
@@ -237,6 +237,7 @@ pub struct GraphicsState {
     total_pixels_bytes: usize,
     display_offset: usize,
     screen_lines: usize,
+    memory_limit: usize,
 }
 
 impl GraphicsState {
@@ -248,6 +249,19 @@ impl GraphicsState {
     pub fn set_viewport(&mut self, display_offset: usize, screen_lines: usize) {
         self.display_offset = display_offset;
         self.screen_lines = screen_lines;
+    }
+
+    /// Set the maximum stored image memory in bytes.
+    pub fn set_memory_limit(&mut self, limit: usize) {
+        self.memory_limit = limit;
+    }
+
+    fn memory_limit(&self) -> usize {
+        if self.memory_limit == 0 {
+            MAX_STORED_IMAGE_BYTES
+        } else {
+            self.memory_limit
+        }
     }
 
     pub fn images(&self) -> &HashMap<u32, StoredImage> {
@@ -689,7 +703,8 @@ impl GraphicsState {
                 self.total_pixels_bytes += pixel_len;
 
                 // Evict older unreferenced images first if the memory budget is exceeded.
-                if self.total_pixels_bytes > MAX_STORED_IMAGE_BYTES {
+                let memory_limit = self.memory_limit();
+                if self.total_pixels_bytes > memory_limit {
                     let mut unpinned: Vec<(u32, u64)> = self
                         .images
                         .iter()
@@ -702,7 +717,7 @@ impl GraphicsState {
                         .collect();
                     unpinned.sort_by_key(|&(_, version)| version);
                     for (unpinned_id, _) in unpinned {
-                        if self.total_pixels_bytes <= MAX_STORED_IMAGE_BYTES {
+                        if self.total_pixels_bytes <= memory_limit {
                             break;
                         }
                         if let Some(removed) = self.images.remove(&unpinned_id) {

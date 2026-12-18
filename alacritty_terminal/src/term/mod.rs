@@ -346,6 +346,9 @@ pub struct Config {
     /// The maximum amount of scrolling history.
     pub scrolling_history: usize,
 
+    /// Maximum stored kitty graphics image memory in bytes.
+    pub graphics_memory_limit: usize,
+
     /// Default cursor style to reset the cursor to.
     pub default_cursor_style: CursorStyle,
 
@@ -368,6 +371,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             scrolling_history: 5000,
+            graphics_memory_limit: 64 * 1024 * 1024,
             semantic_escape_chars: SEMANTIC_ESCAPE_CHARS.to_owned(),
             default_cursor_style: Default::default(),
             vi_mode_cursor_style: Default::default(),
@@ -484,7 +488,11 @@ impl<T> Term<T> {
             scroll_region,
             event_proxy,
             damage,
-            graphics: GraphicsState::new(),
+            graphics: {
+                let mut graphics = GraphicsState::new();
+                graphics.set_memory_limit(config.graphics_memory_limit);
+                graphics
+            },
             inactive_graphics: GraphicsState::new(),
             cell_width: 10.0,
             cell_height: 20.0,
