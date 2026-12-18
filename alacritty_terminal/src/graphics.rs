@@ -297,7 +297,11 @@ impl GraphicsState {
         if placement_id != 0 {
             self.virtual_placements.get(&(image_id, placement_id))
         } else {
-            self.virtual_placements.iter().find(|&(&(id, _), _)| id == image_id).map(|(_, v)| v)
+            self.virtual_placements
+                .iter()
+                .filter(|&(&(id, _), _)| id == image_id)
+                .min_by_key(|&(&(_, pid), _)| pid)
+                .map(|(_, v)| v)
         }
     }
 
@@ -899,7 +903,7 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
 
     let format = cmd.format.unwrap_or(Format::Rgba);
     match format {
-        Format::Png => decode_png(&raw_bytes),
+        Format::Png => decode_png(raw_bytes),
         Format::Rgba => {
             let w = cmd.width;
             let h = cmd.height;
@@ -924,10 +928,8 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
             if raw_bytes.len() < expected_len {
                 return Err("RGB payload truncated");
             }
-            let mut rgba = Vec::with_capacity(rgba_len);
-            for chunk in raw_bytes[..expected_len].chunks_exact(3) {
-                rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
-            }
+            raw_bytes.truncate(expected_len);
+            let rgba = expand_rgb_in_place(raw_bytes, rgba_len / 4);
             Ok((w, h, rgba))
         },
     }
@@ -1030,7 +1032,55 @@ fn rgba_buffer_len(width: u32, height: u32) -> Result<usize, &'static str> {
     Ok(len)
 }
 
-fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), &'static str> {
+/// Expand tightly packed RGB triplets to RGBA in-place, growing the buffer once.
+fn expand_rgb_in_place(mut buf: Vec<u8>, pixels: usize) -> Vec<u8> {
+    let rgba_len = pixels * 4;
+    buf.truncate(pixels * 3);
+    buf.resize(rgba_len, 255);
+    for i in (0..pixels).rev() {
+        let (s, d) = (i * 3, i * 4);
+        let (r, g, b) = (buf[s], buf[s + 1], buf[s + 2]);
+        buf[d] = r;
+        buf[d + 1] = g;
+        buf[d + 2] = b;
+        buf[d + 3] = 255;
+    }
+    buf
+}
+
+/// Expand tightly packed grayscale-alpha pairs to RGBA in-place.
+fn expand_gray_alpha_in_place(mut buf: Vec<u8>, pixels: usize) -> Vec<u8> {
+    let rgba_len = pixels * 4;
+    buf.truncate(pixels * 2);
+    buf.resize(rgba_len, 0);
+    for i in (0..pixels).rev() {
+        let (s, d) = (i * 2, i * 4);
+        let (gray, alpha) = (buf[s], buf[s + 1]);
+        buf[d] = gray;
+        buf[d + 1] = gray;
+        buf[d + 2] = gray;
+        buf[d + 3] = alpha;
+    }
+    buf
+}
+
+/// Expand single-channel grayscale bytes to RGBA in-place.
+fn expand_gray_in_place(mut buf: Vec<u8>, pixels: usize) -> Vec<u8> {
+    let rgba_len = pixels * 4;
+    buf.truncate(pixels);
+    buf.resize(rgba_len, 255);
+    for i in (0..pixels).rev() {
+        let gray = buf[i];
+        let d = i * 4;
+        buf[d] = gray;
+        buf[d + 1] = gray;
+        buf[d + 2] = gray;
+        buf[d + 3] = 255;
+    }
+    buf
+}
+
+fn decode_png(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), &'static str> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     // Expand palette/low bit-depth/tRNS images and downscale 16-bit samples to 8-bit.
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -1046,39 +1096,24 @@ fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), &'static str> {
     }
     let mut buf = vec![0; output_size];
     let info = reader.next_frame(&mut buf).map_err(|_| "PNG frame decode failed")?;
-    if info.width != width || info.height != height {
+    let (info_width, info_height) = (info.width, info.height);
+    let color_type = info.color_type;
+    let buffer_size = info.buffer_size();
+    // Drop the decoder and compressed input buffer before expanding pixels.
+    drop(reader);
+    if info_width != width || info_height != height {
         return Err("PNG dimensions changed between frames");
     }
+    let pixels = (width as usize) * (height as usize);
 
-    let rgba = match info.color_type {
+    let rgba = match color_type {
         png::ColorType::Rgba => {
-            buf.truncate(info.buffer_size());
-            if buf.len() != rgba_len {
-                return Err("PNG frame size mismatch");
-            }
+            buf.truncate(buffer_size);
             buf
         },
-        png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity(rgba_len);
-            for chunk in buf[..info.buffer_size()].chunks_exact(3) {
-                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
-            }
-            out
-        },
-        png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity(rgba_len);
-            for chunk in buf[..info.buffer_size()].chunks_exact(2) {
-                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
-            }
-            out
-        },
-        png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity(rgba_len);
-            for &gray in &buf[..info.buffer_size()] {
-                out.extend_from_slice(&[gray, gray, gray, 255]);
-            }
-            out
-        },
+        png::ColorType::Rgb => expand_rgb_in_place(buf, pixels),
+        png::ColorType::GrayscaleAlpha => expand_gray_alpha_in_place(buf, pixels),
+        png::ColorType::Grayscale => expand_gray_in_place(buf, pixels),
         png::ColorType::Indexed => return Err("Indexed PNG not supported"),
     };
     if rgba.len() != rgba_len {
@@ -1367,7 +1402,7 @@ mod tests {
             }
             w.write_image_data(&be).unwrap();
         }
-        let (w, h, rgba) = decode_png(&png_data).expect("16-bit PNG must decode");
+        let (w, h, rgba) = decode_png(png_data).expect("16-bit PNG must decode");
         assert_eq!((w, h), (2, 1));
         assert_eq!(rgba.len(), 8);
         // high byte of each 16-bit sample
@@ -1502,7 +1537,7 @@ mod tests {
             // 2 pixels: black (0), white (1), packed MSB first.
             w.write_image_data(&[0b0100_0000]).unwrap();
         }
-        let (w, h, rgba) = decode_png(&png_data).expect("1-bit grayscale PNG must decode");
+        let (w, h, rgba) = decode_png(png_data).expect("1-bit grayscale PNG must decode");
         assert_eq!((w, h), (2, 1));
         assert_eq!(rgba, vec![0, 0, 0, 255, 255, 255, 255, 255]);
     }
