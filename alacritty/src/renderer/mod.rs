@@ -638,30 +638,26 @@ impl ImageRenderer {
                 }
             });
 
-            // 2. Identify visible images in this pass and upload only their textures (Lazy VRAM Upload)
+            // 2. Identify all images visible this frame (both z passes share one upload set)
+            // and evict textures that are no longer visible to keep VRAM bounded.
             let mut needed_images = HashSet::new();
-
-            // Direct placements matching z_pass
             for placement in graphics.placements() {
-                let matches_z = match z_pass {
-                    ImageZPass::UnderText => placement.z_index < 0,
-                    ImageZPass::OverText => placement.z_index >= 0,
-                };
-                if !matches_z {
-                    continue;
-                }
-
                 if placement_visible(placement, display_offset, size_info.screen_lines()) {
                     needed_images.insert(placement.image_id);
                 }
             }
-
-            // Placeholder tiles only render on OverText pass
-            if z_pass == ImageZPass::OverText {
-                for tile in tiles {
-                    needed_images.insert(tile.image_id);
-                }
+            for tile in tiles {
+                needed_images.insert(tile.image_id);
             }
+
+            self.textures.retain(|id, (tex, _)| {
+                if needed_images.contains(id) {
+                    true
+                } else {
+                    gl::DeleteTextures(1, tex);
+                    false
+                }
+            });
 
             if needed_images.is_empty() {
                 return;
