@@ -12,7 +12,7 @@ use glutin::display::{GetGlDisplay, GlDisplay};
 use log::{LevelFilter, debug, info};
 use unicode_width::UnicodeWidthChar;
 
-use alacritty_terminal::graphics::{GraphicsState, PlaceholderTile};
+use alacritty_terminal::graphics::{GraphicsState, PlaceholderTile, placement_visible};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::Point;
 use alacritty_terminal::term::cell::Flags;
@@ -650,10 +650,7 @@ impl ImageRenderer {
                     continue;
                 }
 
-                let viewport_line = placement.line.0 + display_offset as i32;
-                if viewport_line + (placement.lines as i32) > 0
-                    && (viewport_line as usize) < size_info.screen_lines()
-                {
+                if placement_visible(placement, display_offset, size_info.screen_lines()) {
                     needed_images.insert(placement.image_id);
                 }
             }
@@ -750,12 +747,10 @@ impl ImageRenderer {
                 let Some(&(tex, _)) = self.textures.get(&placement.image_id) else { continue };
                 let Some(img) = graphics.images().get(&placement.image_id) else { continue };
 
-                let viewport_line = placement.line.0 + display_offset as i32;
-                if viewport_line + (placement.lines as i32) <= 0
-                    || viewport_line as usize >= size_info.screen_lines()
-                {
+                if !placement_visible(placement, display_offset, size_info.screen_lines()) {
                     continue;
                 }
+                let viewport_line = placement.line.0 + display_offset as i32;
 
                 let x = size_info.padding_x() + placement.column.0 as f32 * size_info.cell_width();
                 let y = size_info.padding_y() + viewport_line as f32 * size_info.cell_height();

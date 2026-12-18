@@ -27,7 +27,7 @@ use crossfont::{Rasterize, Rasterizer, Size as FontSize};
 use unicode_width::UnicodeWidthChar;
 
 use alacritty_terminal::event::{EventListener, OnResize, WindowSize};
-use alacritty_terminal::graphics::{PlaceholderTile, diacritic_to_num};
+use alacritty_terminal::graphics::{PlaceholderTile, diacritic_to_num, placement_visible};
 use alacritty_terminal::grid::Dimensions as TermDimensions;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::selection::Selection;
@@ -825,11 +825,7 @@ impl Display {
             .placements()
             .iter()
             .filter(|p| p.z_index < 0)
-            .filter(|p| {
-                let vp_line = p.line.0 + display_offset as i32;
-                vp_line + p.lines as i32 > 0
-                    && (vp_line as usize) < size_info.screen_lines()
-            })
+            .filter(|p| placement_visible(p, display_offset, size_info.screen_lines()))
             .map(|p| (p.line.0 + display_offset as i32, p.column.0 as i32, p.lines as i32, p.columns as i32))
             .collect();
         if !under_text_rects.is_empty() {
@@ -852,10 +848,8 @@ impl Display {
         drop(terminal);
 
         for placement in graphics.placements() {
-            let viewport_line = placement.line.0 + display_offset as i32;
-            if viewport_line + (placement.lines as i32) > 0
-                && (viewport_line as usize) < size_info.screen_lines()
-            {
+            if placement_visible(placement, display_offset, size_info.screen_lines()) {
+                let viewport_line = placement.line.0 + display_offset as i32;
                 let x = size_info.padding_x() + placement.column.0 as f32 * size_info.cell_width();
                 let y = size_info.padding_y() + viewport_line as f32 * size_info.cell_height();
                 let w = placement.columns as f32 * size_info.cell_width();

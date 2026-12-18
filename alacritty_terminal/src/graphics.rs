@@ -193,6 +193,17 @@ pub struct ImagePlacement {
     pub src_h: u32,
 }
 
+/// Whether a placement overlaps the visible viewport for the current scroll offset.
+pub fn placement_visible(
+    placement: &ImagePlacement,
+    display_offset: usize,
+    screen_lines: usize,
+) -> bool {
+    let top = placement.line.0 as i64 + display_offset as i64;
+    let bottom = top + placement.lines as i64;
+    top < screen_lines as i64 && bottom > 0
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VirtualPlacement {
     pub columns: usize,
@@ -1154,6 +1165,32 @@ mod tests {
         assert_eq!(rgba.len(), 8);
         // high byte of each 16-bit sample
         assert_eq!(&rgba, &[255, 0, 0, 255, 0, 255, 0, 128]);
+    }
+
+    #[test]
+    fn test_placement_visible_with_negative_viewport_line() {
+        let mut p = ImagePlacement {
+            image_id: 1,
+            placement_id: 0,
+            line: Line(-2),
+            column: Column(0),
+            columns: 4,
+            lines: 5,
+            z_index: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+        };
+        assert!(placement_visible(&p, 0, 24), "partially visible above viewport");
+        p.line = Line(-5);
+        assert!(!placement_visible(&p, 0, 24));
+        p.line = Line(20);
+        assert!(placement_visible(&p, 0, 24), "partially visible below viewport");
+        p.line = Line(24);
+        assert!(!placement_visible(&p, 0, 24));
+        p.line = Line(0);
+        assert!(placement_visible(&p, 10, 24));
     }
 
     #[test]
