@@ -326,8 +326,11 @@ pub struct Term<T> {
     /// Information about damaged cells.
     damage: TermDamageState,
 
-    /// Kitty graphics protocol state.
+    /// Kitty graphics protocol state for the active screen.
     pub graphics: GraphicsState,
+
+    /// Kitty graphics protocol state for the inactive screen buffer.
+    inactive_graphics: GraphicsState,
 
     /// Pixel dimensions of a cell for graphics scaling.
     pub cell_width: f32,
@@ -481,6 +484,7 @@ impl<T> Term<T> {
             event_proxy,
             damage,
             graphics: GraphicsState::new(),
+            inactive_graphics: GraphicsState::new(),
             cell_width: 10.0,
             cell_height: 20.0,
             config,
@@ -768,7 +772,6 @@ impl<T> Term<T> {
 
     /// Swap primary and alternate screen buffer.
     pub fn swap_alt(&mut self) {
-        self.graphics.clear();
         if !self.mode.contains(TermMode::ALT_SCREEN) {
             // Set alt screen cursor to the current primary screen cursor.
             self.inactive_grid.cursor = self.grid.cursor.clone();
@@ -778,6 +781,14 @@ impl<T> Term<T> {
 
             // Reset alternate screen contents.
             self.inactive_grid.reset_region(..);
+
+            // Alt screen starts with no images; primary graphics stay dormant.
+            mem::swap(&mut self.graphics, &mut self.inactive_graphics);
+            self.graphics.clear();
+        } else {
+            // Restore primary graphics and discard the alt screen's images.
+            mem::swap(&mut self.graphics, &mut self.inactive_graphics);
+            self.inactive_graphics.clear();
         }
 
         mem::swap(&mut self.keyboard_mode_stack, &mut self.inactive_keyboard_mode_stack);
@@ -1904,6 +1915,7 @@ impl<T: EventListener> Handler for Term<T> {
         self.grid.reset();
         self.inactive_grid.reset();
         self.graphics.clear();
+        self.inactive_graphics.clear();
         self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
         self.tabs = TabStops::new(self.columns());
         self.title_stack = Vec::new();
