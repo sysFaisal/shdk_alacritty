@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[cfg(target_family = "unix")]
@@ -634,12 +635,27 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
     let mut raw_bytes = match medium {
         Medium::Direct => decode_base64(&cmd.payload)?,
         Medium::File | Medium::TempFile => {
+            const FILE_READ_ERROR: &str = "File read failed";
             let path_bytes = decode_base64(&cmd.payload).unwrap_or_else(|_| cmd.payload.clone());
-            let path_str = std::str::from_utf8(&path_bytes).map_err(|_| "Invalid file path")?;
-            let path = path_str.trim();
-            let data = std::fs::read(path).map_err(|_| "File read failed")?;
-            if medium == Medium::TempFile {
-                let _ = std::fs::remove_file(path);
+            let path_str =
+                std::str::from_utf8(&path_bytes).map_err(|_| FILE_READ_ERROR)?.trim();
+            let canonical = std::fs::canonicalize(path_str).map_err(|_| FILE_READ_ERROR)?;
+            if is_sensitive_path(&canonical) {
+                return Err(FILE_READ_ERROR);
+            }
+            let file = std::fs::File::open(&canonical).map_err(|_| FILE_READ_ERROR)?;
+            let metadata = file.metadata().map_err(|_| FILE_READ_ERROR)?;
+            if !metadata.is_file() {
+                return Err(FILE_READ_ERROR);
+            }
+            let limit = MAX_GRAPHICS_PAYLOAD_SIZE;
+            let mut data = Vec::new();
+            file.take(limit as u64 + 1).read_to_end(&mut data).map_err(|_| FILE_READ_ERROR)?;
+            if data.len() > limit {
+                return Err(FILE_READ_ERROR);
+            }
+            if medium == Medium::TempFile && temp_file_deletable(&canonical) {
+                let _ = std::fs::remove_file(&canonical);
             }
             data
         },
@@ -651,6 +667,10 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
             read_shm(name, cmd.data_sz as usize)?
         },
     };
+
+    if raw_bytes.len() > MAX_GRAPHICS_PAYLOAD_SIZE {
+        return Err("Payload size exceeds maximum limit");
+    }
 
     let format = cmd.format.unwrap_or(Format::Rgba);
     // ponytail: client debugging aid; dumps the exact client payload for diffing.
@@ -692,6 +712,31 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
             Ok((w, h, rgba))
         },
     }
+}
+
+/// Refuse special/sensitive paths for file transmission even after symlink resolution.
+fn is_sensitive_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let proc_or_sys = s == "/proc" || s.starts_with("/proc/") || s == "/sys" || s.starts_with("/sys/");
+    let dev = s == "/dev" || (s.starts_with("/dev/") && !s.starts_with("/dev/shm/"));
+    proc_or_sys || dev
+}
+
+/// Only delete temporary files created in a known temp directory for the graphics protocol.
+fn temp_file_deletable(path: &Path) -> bool {
+    let Some(s) = path.to_str() else { return false };
+    if !s.contains("tty-graphics-protocol") {
+        return false;
+    }
+    let mut dirs: Vec<PathBuf> = vec![PathBuf::from("/tmp"), PathBuf::from("/dev/shm")];
+    if let Some(tmp) = std::env::var_os("TMPDIR") {
+        dirs.push(PathBuf::from(tmp));
+    }
+    dirs.push(std::env::temp_dir());
+    dirs.into_iter().any(|dir| {
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        path.starts_with(dir)
+    })
 }
 
 #[cfg(target_family = "unix")]
@@ -1109,6 +1154,18 @@ mod tests {
         assert_eq!(rgba.len(), 8);
         // high byte of each 16-bit sample
         assert_eq!(&rgba, &[255, 0, 0, 255, 0, 255, 0, 128]);
+    }
+
+    #[test]
+    fn test_file_medium_path_checks() {
+        assert!(is_sensitive_path(Path::new("/proc/self/environ")));
+        assert!(is_sensitive_path(Path::new("/sys/kernel/notes")));
+        assert!(is_sensitive_path(Path::new("/dev/zero")));
+        assert!(!is_sensitive_path(Path::new("/dev/shm/image.png")));
+        assert!(!is_sensitive_path(Path::new("/tmp/image.png")));
+        assert!(temp_file_deletable(Path::new("/tmp/tty-graphics-protocol-1.png")));
+        assert!(!temp_file_deletable(Path::new("/tmp/image.png")));
+        assert!(!temp_file_deletable(Path::new("/home/user/tty-graphics-protocol.png")));
     }
 
     #[test]
