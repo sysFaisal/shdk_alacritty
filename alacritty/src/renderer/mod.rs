@@ -209,7 +209,11 @@ impl Renderer {
         tiles: &[PlaceholderTile],
         z_pass: ImageZPass,
     ) {
-        if graphics.placements().is_empty() && tiles.is_empty() && graphics.images().is_empty() {
+        if graphics.placements().is_empty()
+            && tiles.is_empty()
+            && graphics.images().is_empty()
+            && self.image_renderer.textures.is_empty()
+        {
             return;
         }
 
@@ -553,23 +557,23 @@ struct ImageRenderer {
     vao: gl::types::GLuint,
     vbo: gl::types::GLuint,
     textures: HashMap<u32, (gl::types::GLuint, u64)>,
-    // Insertion-ordered so cross-texture draw order follows z_index.
+    // Draw-order batches: a new batch starts whenever the texture changes so
+    // quads across textures are drawn in strict z-index order.
     batch_buffers: Vec<(gl::types::GLuint, Vec<f32>)>,
 }
 
 impl ImageRenderer {
-    /// Insertion-ordered batch slot for a texture: entries are pushed in the
-    /// order first used, which after z-sorting placements equals z order.
+    /// Append to the current batch only if it uses the same texture; otherwise
+    /// start a new draw batch to preserve z-ordering.
     fn batch_buffer_for(
         buffers: &mut Vec<(gl::types::GLuint, Vec<f32>)>,
         tex: gl::types::GLuint,
     ) -> &mut Vec<f32> {
-        if let Some(pos) = buffers.iter().position(|&(t, _)| t == tex) {
-            &mut buffers[pos].1
+        if buffers.last().is_some_and(|(t, _)| *t == tex) {
+            &mut buffers.last_mut().expect("checked non-empty").1
         } else {
             buffers.push((tex, Vec::new()));
-            let idx = buffers.len() - 1;
-            &mut buffers[idx].1
+            &mut buffers.last_mut().expect("just pushed").1
         }
     }
 
@@ -622,10 +626,6 @@ impl ImageRenderer {
         tiles: &[PlaceholderTile],
         z_pass: ImageZPass,
     ) {
-        if graphics.placements().is_empty() && tiles.is_empty() && graphics.images().is_empty() {
-            return;
-        }
-
         unsafe {
             // 1. Remove deleted textures
             self.textures.retain(|id, (tex, _)| {
@@ -734,7 +734,7 @@ impl ImageRenderer {
             // 4. Batch direct placements (sorted by z so higher z quads draw
             // on top even across different textures)
             let mut placements: Vec<_> = graphics.placements().iter().collect();
-            placements.sort_by_key(|p| p.z_index);
+            placements.sort_by_key(|p| (p.z_index, p.image_id));
             for placement in placements {
                 let matches_z = match z_pass {
                     ImageZPass::UnderText => placement.z_index < 0,
