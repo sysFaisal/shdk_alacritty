@@ -367,7 +367,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            scrolling_history: 10000,
+            scrolling_history: 5000,
             semantic_escape_chars: SEMANTIC_ESCAPE_CHARS.to_owned(),
             default_cursor_style: Default::default(),
             vi_mode_cursor_style: Default::default(),
