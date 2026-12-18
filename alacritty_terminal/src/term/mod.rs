@@ -409,6 +409,7 @@ impl<T> Term<T> {
     {
         if let Some(cmd) = GraphicsCommand::parse(bytes) {
             let cursor = self.grid.cursor.point;
+            self.graphics.set_viewport(self.grid.display_offset(), self.screen_lines());
             let (reply, advance) = self.graphics.process_command(
                 cmd,
                 cursor,

@@ -59,6 +59,7 @@ pub struct GraphicsCommand {
     pub unicode_placement: bool, // U=1 for unicode placeholder mode
     pub data_sz: u32,          // S= total size hint (used with t=s)
     pub data_offset: u32,      // O= offset into file/shm
+    pub image_number: u32,     // I= number of images for d=n/N
     pub src_width: u32,        // w= crop width
     pub src_height: u32,       // h= crop height
     pub payload: Vec<u8>,
@@ -94,6 +95,7 @@ impl GraphicsCommand {
             unicode_placement: false,
             data_sz: 0,
             data_offset: 0,
+            image_number: 0,
             src_width: 0,
             src_height: 0,
             payload: payload.to_vec(),
@@ -147,6 +149,7 @@ impl GraphicsCommand {
                     "h" => cmd.src_height = val.parse().unwrap_or(0),
                     "S" => cmd.data_sz = val.parse().unwrap_or(0),
                     "O" => cmd.data_offset = val.parse().unwrap_or(0),
+                    "I" => cmd.image_number = val.parse().unwrap_or(0),
                     "c" => cmd.columns = val.parse().unwrap_or(0),
                     "r" => cmd.lines = val.parse().unwrap_or(0),
                     "x" => cmd.x_offset = val.parse().unwrap_or(0),
@@ -232,11 +235,19 @@ pub struct GraphicsState {
     next_auto_id: u32,
     next_image_version: u64,
     total_pixels_bytes: usize,
+    display_offset: usize,
+    screen_lines: usize,
 }
 
 impl GraphicsState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Update the viewport geometry used by delete commands.
+    pub fn set_viewport(&mut self, display_offset: usize, screen_lines: usize) {
+        self.display_offset = display_offset;
+        self.screen_lines = screen_lines;
     }
 
     pub fn images(&self) -> &HashMap<u32, StoredImage> {
@@ -353,6 +364,38 @@ impl GraphicsState {
         }
     }
 
+    fn free_unreferenced_images(&mut self) {
+        let ids: Vec<u32> = self.images.keys().copied().collect();
+        for id in ids {
+            self.free_image_if_unused(id);
+        }
+    }
+
+    fn delete_placements_where<F: Fn(&ImagePlacement) -> bool>(&mut self, pred: F, keep_data: bool) {
+        self.placements.retain(|p| !pred(p));
+        if !keep_data {
+            self.free_unreferenced_images();
+        }
+    }
+
+    /// Convert 1-based delete cell coordinates to a grid line for the current viewport.
+    fn delete_cell_line(&self, y: u32) -> i32 {
+        y.saturating_sub(1) as i32 - self.display_offset as i32
+    }
+
+    fn delete_cell_col(x: u32) -> usize {
+        x.saturating_sub(1) as usize
+    }
+
+    fn placement_hits_cell(p: &ImagePlacement, line: i32, col: usize) -> bool {
+        let p_bottom =
+            p.line.0.saturating_add(p.lines.min(i32::MAX as usize) as i32);
+        p.line.0 <= line
+            && line < p_bottom
+            && p.column.0 <= col
+            && col < p.column.0.saturating_add(p.columns)
+    }
+
     /// A new placement replaces the one with the same (image id, placement id), per kitty.
     fn push_placement(&mut self, placement: ImagePlacement) {
         if placement.placement_id != 0 {
@@ -419,11 +462,20 @@ impl GraphicsState {
                 if let Some(d) = full_cmd.delete_action {
                     match d {
                         'a' | 'A' => {
-                            self.placements.clear();
-                            if !keep_data {
-                                let ids: Vec<u32> = self.images.keys().copied().collect();
-                                for id in ids {
-                                    self.free_image_if_unused(id);
+                            if self.screen_lines > 0 {
+                                let offset = self.display_offset;
+                                let lines = self.screen_lines;
+                                self.delete_placements_where(
+                                    |p| placement_visible(p, offset, lines),
+                                    keep_data,
+                                );
+                            } else {
+                                self.placements.clear();
+                                if !keep_data {
+                                    let ids: Vec<u32> = self.images.keys().copied().collect();
+                                    for id in ids {
+                                        self.free_image_if_unused(id);
+                                    }
                                 }
                             }
                         },
@@ -434,9 +486,101 @@ impl GraphicsState {
                                 self.free_image_if_unused(full_cmd.id);
                             }
                         },
-                        'p' | 'P' if full_cmd.id > 0 => {
-                            self.drop_placements(full_cmd.id, full_cmd.placement_id);
+                        'n' | 'N' => {
+                            let count = if full_cmd.image_number == 0 {
+                                1
+                            } else {
+                                full_cmd.image_number as usize
+                            };
+                            let mut newest: Vec<(u32, u64)> = self
+                                .images
+                                .iter()
+                                .map(|(&id, img)| (id, img.version))
+                                .collect();
+                            newest.sort_by_key(|&(_, version)| std::cmp::Reverse(version));
+                            for (id, _) in newest.into_iter().take(count) {
+                                self.drop_placements(id, full_cmd.placement_id);
+                                if full_cmd.placement_id == 0 {
+                                    self.remove_virtual_placements(id, 0);
+                                }
+                                if !keep_data {
+                                    self.free_image_if_unused(id);
+                                }
+                            }
                         },
+                        'p' | 'P' => {
+                            let line = self.delete_cell_line(full_cmd.y_offset);
+                            let col = Self::delete_cell_col(full_cmd.x_offset);
+                            self.delete_placements_where(
+                                |p| Self::placement_hits_cell(p, line, col),
+                                keep_data,
+                            );
+                        },
+                        'q' | 'Q' => {
+                            let line = self.delete_cell_line(full_cmd.y_offset);
+                            let col = Self::delete_cell_col(full_cmd.x_offset);
+                            let z = full_cmd.z_index;
+                            self.delete_placements_where(
+                                |p| {
+                                    p.z_index == z
+                                        && Self::placement_hits_cell(p, line, col)
+                                },
+                                keep_data,
+                            );
+                        },
+                        'c' | 'C' => {
+                            let line = cursor.line.0;
+                            let col = cursor.column.0;
+                            self.delete_placements_where(
+                                |p| Self::placement_hits_cell(p, line, col),
+                                keep_data,
+                            );
+                        },
+                        'x' | 'X' => {
+                            let col = Self::delete_cell_col(full_cmd.x_offset);
+                            self.delete_placements_where(
+                                |p| {
+                                    p.column.0 <= col
+                                        && col < p.column.0.saturating_add(p.columns)
+                                },
+                                keep_data,
+                            );
+                        },
+                        'y' | 'Y' => {
+                            let line = self.delete_cell_line(full_cmd.y_offset);
+                            self.delete_placements_where(
+                                |p| {
+                                    let p_bottom = p
+                                        .line
+                                        .0
+                                        .saturating_add(p.lines.min(i32::MAX as usize) as i32);
+                                    p.line.0 <= line && line < p_bottom
+                                },
+                                keep_data,
+                            );
+                        },
+                        'z' | 'Z' => {
+                            let z = full_cmd.z_index;
+                            self.delete_placements_where(|p| p.z_index == z, keep_data);
+                        },
+                        'r' | 'R' => {
+                            let lo = full_cmd.x_offset;
+                            let hi = full_cmd.y_offset.max(lo);
+                            let ids: Vec<u32> = self
+                                .images
+                                .keys()
+                                .copied()
+                                .filter(|&id| id >= lo && id <= hi)
+                                .collect();
+                            for id in ids {
+                                self.drop_placements(id, 0);
+                                self.remove_virtual_placements(id, 0);
+                                if !keep_data {
+                                    self.free_image_if_unused(id);
+                                }
+                            }
+                        },
+                        'f' | 'F' => {},
                         _ => {},
                     }
                 } else if full_cmd.id > 0 {
@@ -1188,6 +1332,33 @@ mod tests {
         assert_eq!(rgba.len(), 8);
         // high byte of each 16-bit sample
         assert_eq!(&rgba, &[255, 0, 0, 255, 0, 255, 0, 128]);
+    }
+
+    #[test]
+    fn test_delete_visible_and_cell_selectors() {
+        let mut state = GraphicsState::new();
+        for id in 1..=2u32 {
+            let transmit =
+                GraphicsCommand::parse(format!("a=t,f=32,s=1,v=1,i={id},q=2;AAAAAA==").as_bytes())
+                    .unwrap();
+            state.process_command(transmit, Point::default(), 10.0, 20.0);
+        }
+        let visible = GraphicsCommand::parse(b"a=p,i=1,p=1,c=2,r=2,q=2").unwrap();
+        state.process_command(visible, Point::new(Line(1), Column(1)), 10.0, 20.0);
+        let scrolled = GraphicsCommand::parse(b"a=p,i=2,p=1,c=2,r=2,q=2").unwrap();
+        state.process_command(scrolled, Point::new(Line(15), Column(1)), 10.0, 20.0);
+
+        state.set_viewport(0, 10);
+        let delete_visible = GraphicsCommand::parse(b"a=d,d=a,q=2").unwrap();
+        state.process_command(delete_visible, Point::default(), 10.0, 20.0);
+        assert_eq!(state.placements().len(), 1, "only visible placement should be deleted");
+        assert_eq!(state.placements()[0].image_id, 2);
+        assert!(state.images().contains_key(&1), "lowercase delete keeps image data");
+
+        // d=p deletes placements intersecting the 1-based cell specified by x,y.
+        let delete_cell = GraphicsCommand::parse(b"a=d,d=p,x=2,y=16,q=2").unwrap();
+        state.process_command(delete_cell, Point::default(), 10.0, 20.0);
+        assert!(state.placements().is_empty());
     }
 
     #[test]
