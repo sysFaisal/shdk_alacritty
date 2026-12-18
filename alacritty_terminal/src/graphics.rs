@@ -655,7 +655,7 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
             if w == 0 || h == 0 {
                 return Err("Missing width or height for raw RGBA");
             }
-            let expected_len = (w * h * 4) as usize;
+            let expected_len = rgba_buffer_len(w, h)?;
             if raw_bytes.len() < expected_len {
                 return Err("RGBA payload truncated");
             }
@@ -668,16 +668,14 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
             if w == 0 || h == 0 {
                 return Err("Missing width or height for raw RGB");
             }
-            let expected_len = (w * h * 3) as usize;
+            let rgba_len = rgba_buffer_len(w, h)?;
+            let expected_len = rgba_len / 4 * 3;
             if raw_bytes.len() < expected_len {
                 return Err("RGB payload truncated");
             }
-            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            let mut rgba = Vec::with_capacity(rgba_len);
             for chunk in raw_bytes[..expected_len].chunks_exact(3) {
-                rgba.push(chunk[0]);
-                rgba.push(chunk[1]);
-                rgba.push(chunk[2]);
-                rgba.push(255);
+                rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
             Ok((w, h, rgba))
         },
@@ -741,94 +739,77 @@ fn read_shm(_name: &str, _hint_size: usize) -> Result<Vec<u8>, &'static str> {
     Err("Shared memory transport is not supported on this platform")
 }
 
-fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), &'static str> {
-    let decoder = png::Decoder::new(Cursor::new(bytes));
-    let mut reader = decoder.read_info().map_err(|_| "PNG header decode failed")?;
-    let mut buf = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).map_err(|_| "PNG frame decode failed")?;
-    if info.bit_depth == png::BitDepth::Sixteen {
-        return decode_png16(bytes);
+/// Validate image dimensions and return the size in bytes of an RGBA buffer.
+fn rgba_buffer_len(width: u32, height: u32) -> Result<usize, &'static str> {
+    if width == 0 || height == 0 {
+        return Err("Invalid image dimensions");
     }
-    let width = info.width;
-    let height = info.height;
+    let len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or("Image dimensions too large")?;
+    if len > MAX_GRAPHICS_PAYLOAD_SIZE {
+        return Err("Image dimensions exceed maximum size");
+    }
+    Ok(len)
+}
+
+fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), &'static str> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    // Expand palette/low bit-depth/tRNS images and downscale 16-bit samples to 8-bit.
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(|_| "PNG header decode failed")?;
+    let (width, height) = {
+        let info = reader.info();
+        (info.width, info.height)
+    };
+    let rgba_len = rgba_buffer_len(width, height)?;
+    let output_size = reader.output_buffer_size();
+    if output_size > rgba_len || output_size > MAX_GRAPHICS_PAYLOAD_SIZE {
+        return Err("PNG output exceeds maximum size");
+    }
+    let mut buf = vec![0; output_size];
+    let info = reader.next_frame(&mut buf).map_err(|_| "PNG frame decode failed")?;
+    if info.width != width || info.height != height {
+        return Err("PNG dimensions changed between frames");
+    }
 
     let rgba = match info.color_type {
         png::ColorType::Rgba => {
             buf.truncate(info.buffer_size());
+            if buf.len() != rgba_len {
+                return Err("PNG frame size mismatch");
+            }
             buf
         },
         png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((width * height * 4) as usize);
+            let mut out = Vec::with_capacity(rgba_len);
             for chunk in buf[..info.buffer_size()].chunks_exact(3) {
-                out.push(chunk[0]);
-                out.push(chunk[1]);
-                out.push(chunk[2]);
-                out.push(255);
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
             out
         },
         png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity((width * height * 4) as usize);
+            let mut out = Vec::with_capacity(rgba_len);
             for chunk in buf[..info.buffer_size()].chunks_exact(2) {
-                out.push(chunk[0]);
-                out.push(chunk[0]);
-                out.push(chunk[0]);
-                out.push(chunk[1]);
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
             out
         },
         png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity((width * height * 4) as usize);
+            let mut out = Vec::with_capacity(rgba_len);
             for &gray in &buf[..info.buffer_size()] {
-                out.push(gray);
-                out.push(gray);
-                out.push(gray);
-                out.push(255);
+                out.extend_from_slice(&[gray, gray, gray, 255]);
             }
             out
         },
         png::ColorType::Indexed => return Err("Indexed PNG not supported"),
         _ => return Err("Unsupported PNG color type"),
     };
-
-    Ok((width, height, rgba))
-}
-
-/// Downscale a 16-bit PNG to 8 bits per channel; 16-bit is what image encoders
-/// emit when the source image carries 16-bit samples (e.g. opencode/OpenTUI).
-fn decode_png16(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), &'static str> {
-    let decoder = png::Decoder::new(Cursor::new(bytes));
-    let mut reader = decoder.read_info().map_err(|_| "PNG header decode failed")?;
-    let mut buf = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).map_err(|_| "PNG frame decode failed")?;
-    let (width, height) = (info.width, info.height);
-    let data = &buf[..info.buffer_size()];
-
-    // Take the high byte of every big-endian 16-bit sample.
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-    match info.color_type {
-        png::ColorType::Rgba => {
-            for quad in data.chunks_exact(8) {
-                rgba.extend_from_slice(&[quad[0], quad[2], quad[4], quad[6]]);
-            }
-        },
-        png::ColorType::Rgb => {
-            for triple in data.chunks_exact(6) {
-                rgba.extend_from_slice(&[triple[0], triple[2], triple[4], 255]);
-            }
-        },
-        png::ColorType::GrayscaleAlpha => {
-            for pair in data.chunks_exact(4) {
-                rgba.extend_from_slice(&[pair[0], pair[0], pair[0], pair[2]]);
-            }
-        },
-        png::ColorType::Grayscale => {
-            for sample in data.chunks_exact(2) {
-                rgba.extend_from_slice(&[sample[0], sample[0], sample[0], 255]);
-            }
-        },
-        png::ColorType::Indexed => return Err("Indexed PNG not supported"),
+    if rgba.len() != rgba_len {
+        return Err("PNG decoded size mismatch");
     }
+
     Ok((width, height, rgba))
 }
 
@@ -1117,6 +1098,22 @@ mod tests {
         assert_eq!(rgba.len(), 8);
         // high byte of each 16-bit sample
         assert_eq!(&rgba, &[255, 0, 0, 255, 0, 255, 0, 128]);
+    }
+
+    #[test]
+    fn test_decode_png_low_bit_grayscale() {
+        let mut png_data = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_data, 2, 1);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::One);
+            let mut w = enc.write_header().unwrap();
+            // 2 pixels: black (0), white (1), packed MSB first.
+            w.write_image_data(&[0b0100_0000]).unwrap();
+        }
+        let (w, h, rgba) = decode_png(&png_data).expect("1-bit grayscale PNG must decode");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba, vec![0, 0, 0, 255, 255, 255, 255, 255]);
     }
 
     #[test]
