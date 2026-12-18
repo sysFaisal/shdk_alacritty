@@ -589,19 +589,20 @@ impl GraphicsState {
                 }
                 self.total_pixels_bytes += pixel_len;
 
-                // Evict unreferenced images if memory budget is exceeded
+                // Evict older unreferenced images first if the memory budget is exceeded.
                 if self.total_pixels_bytes > MAX_STORED_IMAGE_BYTES {
-                    let unpinned: Vec<u32> = self
+                    let mut unpinned: Vec<(u32, u64)> = self
                         .images
-                        .keys()
-                        .copied()
-                        .filter(|&id| {
+                        .iter()
+                        .filter(|&(&id, _)| {
                             id != image_id
                                 && !self.placements.iter().any(|p| p.image_id == id)
                                 && !self.virtual_placements.keys().any(|&(vid, _)| vid == id)
                         })
+                        .map(|(&id, img)| (id, img.version))
                         .collect();
-                    for unpinned_id in unpinned {
+                    unpinned.sort_by_key(|&(_, version)| version);
+                    for (unpinned_id, _) in unpinned {
                         if self.total_pixels_bytes <= MAX_STORED_IMAGE_BYTES {
                             break;
                         }

@@ -105,6 +105,6 @@ Row and column indexing in Kitty's Unicode placeholder protocol uses combining d
 - `Renderer::draw_images` runs in two passes: `ImageZPass::UnderText` (before `draw_cells`) and `ImageZPass::OverText` (after `draw_cells`), ensuring accurate visual stacking.
 
 ### D. LRU Memory Cap & Parser Safeguards
-- A 256MB memory cap with LRU eviction prevents unbounded RAM growth in `GraphicsState`.
+- A 256MB soft memory cap with oldest-unreferenced-image eviction prevents unbounded RAM growth in `GraphicsState` (referenced images are never evicted, even above the cap).
 - `GraphicsStreamParser` enforces a 128MB maximum payload buffer to guard against malformed or unterminated escape sequences.
 - Cursor trail delta time (`dt`) is clamped between 1ms and 50ms to eliminate visual spikes during background tab switching.
