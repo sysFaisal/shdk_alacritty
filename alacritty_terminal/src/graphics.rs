@@ -214,6 +214,7 @@ pub struct VirtualPlacement {
 pub struct PlaceholderTile {
     pub point: Point<usize>,
     pub image_id: u32,
+    pub placement_id: u32,
     pub row: usize,
     pub col: usize,
 }
@@ -226,7 +227,7 @@ pub const MAX_STORED_IMAGE_BYTES: usize = 256 * 1024 * 1024; // 256 MB LRU image
 pub struct GraphicsState {
     images: HashMap<u32, StoredImage>,
     placements: Vec<ImagePlacement>,
-    virtual_placements: HashMap<u32, VirtualPlacement>,
+    virtual_placements: HashMap<(u32, u32), VirtualPlacement>,
     chunk_buffer: Option<GraphicsCommand>,
     next_auto_id: u32,
     next_image_version: u64,
@@ -250,8 +251,18 @@ impl GraphicsState {
         &mut self.placements
     }
 
-    pub fn virtual_placements(&self) -> &HashMap<u32, VirtualPlacement> {
+    pub fn virtual_placements(&self) -> &HashMap<(u32, u32), VirtualPlacement> {
         &self.virtual_placements
+    }
+
+    /// Look up a virtual placement by image id and placement id.
+    /// A zero placement id may match any placement of that image.
+    pub fn virtual_placement(&self, image_id: u32, placement_id: u32) -> Option<&VirtualPlacement> {
+        if placement_id != 0 {
+            self.virtual_placements.get(&(image_id, placement_id))
+        } else {
+            self.virtual_placements.iter().find(|&(&(id, _), _)| id == image_id).map(|(_, v)| v)
+        }
     }
 
     /// Scroll placements up when the grid scrolls up.
@@ -314,16 +325,32 @@ impl GraphicsState {
         self.placements.retain(|p| {
             !(p.image_id == image_id && (placement_id == 0 || p.placement_id == placement_id))
         });
+    }
+
+    fn remove_virtual_placements(&mut self, image_id: u32, placement_id: u32) {
         if placement_id == 0 {
-            self.virtual_placements.remove(&image_id);
+            self.virtual_placements.retain(|&(id, _), _| id != image_id);
+        } else {
+            self.virtual_placements.remove(&(image_id, placement_id));
         }
+    }
+
+    fn has_image_refs(&self, image_id: u32) -> bool {
+        self.placements.iter().any(|p| p.image_id == image_id)
+            || self.virtual_placements.keys().any(|&(id, _)| id == image_id)
     }
 
     fn free_image(&mut self, image_id: u32) {
         if let Some(removed) = self.images.remove(&image_id) {
             self.total_pixels_bytes = self.total_pixels_bytes.saturating_sub(removed.pixels.len());
         }
-        self.virtual_placements.remove(&image_id);
+        self.virtual_placements.retain(|&(id, _), _| id != image_id);
+    }
+
+    fn free_image_if_unused(&mut self, image_id: u32) {
+        if !self.has_image_refs(image_id) {
+            self.free_image(image_id);
+        }
     }
 
     /// A new placement replaces the one with the same (image id, placement id), per kitty.
@@ -428,6 +455,8 @@ impl GraphicsState {
                 (Some(response), None)
             },
             Action::Delete => {
+                // Any delete aborts an in-progress chunked upload.
+                self.chunk_buffer = None;
                 // Kitty keeps the image data on a lowercase selector so the client can
                 // re-place it; only the uppercase form frees the pixels. Clients such as
                 // OpenTUI delete each placement with `d=i,i=N,p=P` on every relayout.
@@ -437,16 +466,17 @@ impl GraphicsState {
                         'a' | 'A' => {
                             self.placements.clear();
                             if !keep_data {
-                                self.images.clear();
-                                self.placements.clear();
-                                self.virtual_placements.clear();
-                                self.total_pixels_bytes = 0;
+                                let ids: Vec<u32> = self.images.keys().copied().collect();
+                                for id in ids {
+                                    self.free_image_if_unused(id);
+                                }
                             }
                         },
                         'i' | 'I' if full_cmd.id > 0 => {
                             self.drop_placements(full_cmd.id, full_cmd.placement_id);
+                            self.remove_virtual_placements(full_cmd.id, full_cmd.placement_id);
                             if !keep_data {
-                                self.free_image(full_cmd.id);
+                                self.free_image_if_unused(full_cmd.id);
                             }
                         },
                         'p' | 'P' if full_cmd.id > 0 => {
@@ -456,12 +486,10 @@ impl GraphicsState {
                     }
                 } else if full_cmd.id > 0 {
                     self.drop_placements(full_cmd.id, 0);
+                    self.remove_virtual_placements(full_cmd.id, 0);
                     self.free_image(full_cmd.id);
                 } else {
-                    self.images.clear();
-                    self.placements.clear();
-                    self.virtual_placements.clear();
-                    self.total_pixels_bytes = 0;
+                    self.clear();
                 }
                 (None, None)
             },
@@ -488,7 +516,7 @@ impl GraphicsState {
                     );
                     if full_cmd.unicode_placement {
                         self.virtual_placements.insert(
-                            id,
+                            (id, full_cmd.placement_id),
                             VirtualPlacement { columns: cols, lines },
                         );
                     } else {
@@ -570,7 +598,7 @@ impl GraphicsState {
                         .filter(|&id| {
                             id != image_id
                                 && !self.placements.iter().any(|p| p.image_id == id)
-                                && !self.virtual_placements.contains_key(&id)
+                                && !self.virtual_placements.keys().any(|&(vid, _)| vid == id)
                         })
                         .collect();
                     for unpinned_id in unpinned {
@@ -606,7 +634,7 @@ impl GraphicsState {
                     
                     if full_cmd.unicode_placement {
                         self.virtual_placements.insert(
-                            image_id,
+                            (image_id, full_cmd.placement_id),
                             VirtualPlacement { columns: cols, lines },
                         );
                         None // Don't move cursor for U=1
@@ -1214,6 +1242,29 @@ mod tests {
     }
 
     #[test]
+    fn test_virtual_placements_keyed_by_placement_id() {
+        let mut state = GraphicsState::new();
+        let transmit = GraphicsCommand::parse(b"a=t,f=32,s=1,v=1,i=1,q=2;AAAAAA==").unwrap();
+        state.process_command(transmit, Point::default(), 10.0, 20.0);
+        let place_a = GraphicsCommand::parse(b"a=p,i=1,p=3,c=2,r=1,U=1,q=2").unwrap();
+        let place_b = GraphicsCommand::parse(b"a=p,i=1,p=4,c=4,r=2,U=1,q=2").unwrap();
+        state.process_command(place_a, Point::default(), 10.0, 20.0);
+        state.process_command(place_b, Point::default(), 10.0, 20.0);
+        assert_eq!(state.virtual_placement(1, 3).unwrap().columns, 2);
+        assert_eq!(state.virtual_placement(1, 4).unwrap().columns, 4);
+        assert_eq!(state.virtual_placement(1, 0).unwrap().lines, 1);
+
+        let delete_placement = GraphicsCommand::parse(b"a=d,d=p,i=1,p=3,q=2").unwrap();
+        state.process_command(delete_placement, Point::default(), 10.0, 20.0);
+        assert!(state.virtual_placement(1, 3).is_some(), "d=p must not affect virtual placements");
+
+        let delete_image = GraphicsCommand::parse(b"a=d,d=i,i=1,p=4,q=2").unwrap();
+        state.process_command(delete_image, Point::default(), 10.0, 20.0);
+        assert!(state.virtual_placement(1, 4).is_none());
+        assert!(state.virtual_placement(1, 3).is_some());
+    }
+
+    #[test]
     fn test_scroll_regions_and_clear() {
         let mut state = GraphicsState::new();
         for id in 1..=2u32 {
@@ -1364,13 +1415,19 @@ mod tests {
         // Put virtual placement
         let cmd_put = GraphicsCommand::parse(b"a=p,i=1,c=5,r=5,U=1").unwrap();
         let _ = state.process_command(cmd_put, Point::default(), 10.0, 20.0);
-        assert!(state.virtual_placements().contains_key(&1));
+        assert!(state.virtual_placements().contains_key(&(1, 0)));
 
-        // Delete all, freeing the image data.
+        // Delete all placements: virtual placements keep the image data alive.
         let cmd_del = GraphicsCommand::parse(b"a=d,d=A").unwrap();
         let _ = state.process_command(cmd_del, Point::default(), 10.0, 20.0);
-        assert!(state.images().is_empty());
+        assert!(state.images().contains_key(&1));
         assert!(state.placements().is_empty());
+        assert!(state.virtual_placements().contains_key(&(1, 0)));
+
+        // Deleting by image id frees the image and its virtual placements.
+        let cmd_del_id = GraphicsCommand::parse(b"a=d,d=I,i=1").unwrap();
+        let _ = state.process_command(cmd_del_id, Point::default(), 10.0, 20.0);
+        assert!(state.images().is_empty());
         assert!(state.virtual_placements().is_empty());
     }
 }

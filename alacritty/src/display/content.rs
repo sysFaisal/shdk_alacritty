@@ -193,6 +193,7 @@ pub struct RenderableCell {
     pub bg: Rgb,
     pub bg_alpha: f32,
     pub underline: Rgb,
+    pub underline_color: Option<Rgb>,
     pub flags: Flags,
     pub extra: Option<Box<RenderableCellExtra>>,
 }
@@ -281,9 +282,9 @@ impl RenderableCell {
         let cell_point = cell.point;
         let point = term::point_to_viewport(display_offset, cell_point).unwrap();
 
-        let underline = cell
-            .underline_color()
-            .map_or(fg, |underline| Self::compute_fg_rgb(content, underline, flags));
+        let underline_color =
+            cell.underline_color().map(|underline| Self::compute_fg_rgb(content, underline, flags));
+        let underline = underline_color.unwrap_or(fg);
 
         let zerowidth = cell.zerowidth();
         let hyperlink = cell.hyperlink();
@@ -295,7 +296,7 @@ impl RenderableCell {
             })
         });
 
-        RenderableCell { flags, character, bg_alpha, point, fg, bg, underline, extra }
+        RenderableCell { flags, character, bg_alpha, point, fg, bg, underline, underline_color, extra }
     }
 
     /// Check if cell contains any renderable content.

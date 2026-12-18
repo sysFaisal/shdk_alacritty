@@ -283,6 +283,7 @@ impl Renderer {
                 fg,
                 bg,
                 underline: fg,
+                underline_color: None,
             })
         });
 
@@ -788,7 +789,7 @@ impl ImageRenderer {
             if z_pass == ImageZPass::OverText {
                 for tile in tiles {
                     let Some(&(tex, _)) = self.textures.get(&tile.image_id) else { continue };
-                    let vp = graphics.virtual_placements().get(&tile.image_id);
+                    let vp = graphics.virtual_placement(tile.image_id, tile.placement_id);
                     let total_cols = vp.map_or(1, |v| v.columns.max(1));
                     let total_lines = vp.map_or(1, |v| v.lines.max(1));
 
