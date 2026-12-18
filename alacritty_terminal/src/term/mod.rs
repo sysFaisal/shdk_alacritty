@@ -416,16 +416,22 @@ impl<T> Term<T> {
                 self.event_proxy.send_event(Event::PtyWrite(reply));
             }
             if let Some((cols, lines, _)) = advance {
-                // Scroll if needed to fit the image, then move cursor.
+                // Kitty moves the cursor right by the placement width and down by its height,
+                // scrolling when that would move it past the bottom of the screen.
                 let screen_lines = self.screen_lines();
-                let last_row = cursor.line.0 + (lines as i32).saturating_sub(1);
-                let overflow = last_row - (screen_lines as i32 - 1);
-                if overflow > 0 {
-                    self.scroll_up(overflow as usize);
+                let lines_i32 = i32::try_from(lines).unwrap_or(i32::MAX);
+                let desired_line = cursor.line.0.saturating_add(lines_i32);
+                let bottom = screen_lines as i32 - 1;
+                let overflow = desired_line.saturating_sub(bottom).max(0) as usize;
+                let region_lines = (self.scroll_region.end - self.scroll_region.start).0.max(0) as usize;
+                let scroll_lines = overflow.min(region_lines);
+                if scroll_lines > 0 {
+                    self.scroll_up(scroll_lines);
                 }
-                let target_col = cursor.column.0 + cols;
-                let target_line = (cursor.line.0 + (lines as i32).saturating_sub(1))
-                    .min(screen_lines as i32 - 1);
+                let target_line = desired_line
+                    .saturating_sub(scroll_lines.min(i32::MAX as usize) as i32)
+                    .min(bottom);
+                let target_col = cursor.column.0.saturating_add(cols);
                 self.goto(target_line, target_col);
             }
             self.mark_fully_damaged();
