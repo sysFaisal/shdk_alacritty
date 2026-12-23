@@ -5,6 +5,7 @@ members = [
     "alacritty_config",
     "alacritty_config_derive",
 ]
+exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]

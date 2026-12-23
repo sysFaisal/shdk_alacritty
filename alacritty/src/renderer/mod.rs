@@ -831,8 +831,12 @@ impl ImageRenderer {
                 }
                 let viewport_line = placement.line.0 + display_offset as i32;
 
-                let x = size_info.padding_x() + placement.column.0 as f32 * size_info.cell_width();
-                let y = size_info.padding_y() + viewport_line as f32 * size_info.cell_height();
+                let x = size_info.padding_x()
+                    + placement.column.0 as f32 * size_info.cell_width()
+                    + f32::from(placement.cell_x_offset);
+                let y = size_info.padding_y()
+                    + viewport_line as f32 * size_info.cell_height()
+                    + f32::from(placement.cell_y_offset);
                 let w = placement.columns as f32 * size_info.cell_width();
                 let h = placement.lines as f32 * size_info.cell_height();
 
@@ -863,34 +867,41 @@ impl ImageRenderer {
                 append_quad(buf, left_ndc, top_ndc, right_ndc, bottom_ndc, u0, v0, u1, v1);
             }
 
-            // 3. Batch Unicode placeholder tiles (U=1) (only on OverText pass).
-            if z_pass == ImageZPass::OverText {
-                for tile in tiles {
-                    let Some(entry) = self.textures.get(&tile.image_id) else { continue };
-                    let vp = graphics.virtual_placement(tile.image_id, tile.placement_id);
-                    let total_cols = vp.map_or(1, |v| v.columns.max(1));
-                    let total_lines = vp.map_or(1, |v| v.lines.max(1));
-
-                    let u0 = (tile.col as f32) / (total_cols as f32);
-                    let u1 = ((tile.col + 1) as f32) / (total_cols as f32);
-                    let v0 = (tile.row as f32) / (total_lines as f32);
-                    let v1 = ((tile.row + 1) as f32) / (total_lines as f32);
-
-                    let x = size_info.padding_x()
-                        + tile.point.column.0 as f32 * size_info.cell_width();
-                    let y = size_info.padding_y()
-                        + tile.point.line as f32 * size_info.cell_height();
-                    let w = size_info.cell_width();
-                    let h = size_info.cell_height();
-
-                    let left_ndc = (x / size_info.width()) * 2.0 - 1.0;
-                    let right_ndc = ((x + w) / size_info.width()) * 2.0 - 1.0;
-                    let top_ndc = 1.0 - (y / size_info.height()) * 2.0;
-                    let bottom_ndc = 1.0 - ((y + h) / size_info.height()) * 2.0;
-
-                    let buf = ImageRenderer::batch_buffer_for(&mut self.batch_buffers, entry.tex);
-                    append_quad(buf, left_ndc, top_ndc, right_ndc, bottom_ndc, u0, v0, u1, v1);
+            // 3. Batch Unicode placeholder tiles (U=1) on their virtual placement's z pass.
+            for tile in tiles {
+                let vp = graphics.virtual_placement(tile.image_id, tile.placement_id);
+                let z_index = vp.map_or(0, |v| v.z_index);
+                let matches_z = match z_pass {
+                    ImageZPass::UnderText => z_index < 0,
+                    ImageZPass::OverText => z_index >= 0,
+                };
+                if !matches_z {
+                    continue;
                 }
+
+                let Some(entry) = self.textures.get(&tile.image_id) else { continue };
+                let total_cols = vp.map_or(1, |v| v.columns.max(1));
+                let total_lines = vp.map_or(1, |v| v.lines.max(1));
+
+                let u0 = (tile.col as f32) / (total_cols as f32);
+                let u1 = ((tile.col + 1) as f32) / (total_cols as f32);
+                let v0 = (tile.row as f32) / (total_lines as f32);
+                let v1 = ((tile.row + 1) as f32) / (total_lines as f32);
+
+                let x = size_info.padding_x()
+                    + tile.point.column.0 as f32 * size_info.cell_width();
+                let y = size_info.padding_y()
+                    + tile.point.line as f32 * size_info.cell_height();
+                let w = size_info.cell_width();
+                let h = size_info.cell_height();
+
+                let left_ndc = (x / size_info.width()) * 2.0 - 1.0;
+                let right_ndc = ((x + w) / size_info.width()) * 2.0 - 1.0;
+                let top_ndc = 1.0 - (y / size_info.height()) * 2.0;
+                let bottom_ndc = 1.0 - ((y + h) / size_info.height()) * 2.0;
+
+                let buf = ImageRenderer::batch_buffer_for(&mut self.batch_buffers, entry.tex);
+                append_quad(buf, left_ndc, top_ndc, right_ndc, bottom_ndc, u0, v0, u1, v1);
             }
 
             // 4. Execute batched draw: 1 glDrawArrays per unique texture!

@@ -14,7 +14,7 @@ use log::{debug, trace};
 use unicode_width::UnicodeWidthChar;
 
 use crate::event::{Event, EventListener};
-use crate::graphics::{GraphicsCommand, GraphicsState};
+use crate::graphics::{DecodedImage, GraphicsCommand, GraphicsState};
 use crate::grid::{Dimensions, Grid, GridIterator, Scroll};
 use crate::index::{self, Boundary, Column, Direction, Line, Point, Side};
 use crate::selection::{Selection, SelectionRange, SelectionType};
@@ -411,41 +411,114 @@ impl<T> Term<T> {
     where
         T: EventListener,
     {
-        if let Some(cmd) = GraphicsCommand::parse(bytes) {
-            let cursor = self.grid.cursor.point;
-            let display_offset = self.grid.display_offset();
-            let screen_lines = self.screen_lines();
-            Arc::make_mut(&mut self.graphics).set_viewport(display_offset, screen_lines);
-            let (reply, advance) = Arc::make_mut(&mut self.graphics).process_command(
-                cmd,
-                cursor,
-                self.cell_width,
-                self.cell_height,
-            );
-            if let Some(reply) = reply {
-                self.event_proxy.send_event(Event::PtyWrite(reply));
-            }
-            if let Some((cols, lines, _)) = advance {
-                // Kitty moves the cursor right by the placement width and down by its height,
-                // scrolling when that would move it past the bottom of the screen.
-                let screen_lines = self.screen_lines();
-                let lines_i32 = i32::try_from(lines).unwrap_or(i32::MAX);
-                let desired_line = cursor.line.0.saturating_add(lines_i32);
-                let bottom = screen_lines as i32 - 1;
-                let overflow = desired_line.saturating_sub(bottom).max(0) as usize;
-                let region_lines = (self.scroll_region.end - self.scroll_region.start).0.max(0) as usize;
-                let scroll_lines = overflow.min(region_lines);
-                if scroll_lines > 0 {
-                    self.scroll_up(scroll_lines);
-                }
-                let target_line = desired_line
-                    .saturating_sub(scroll_lines.min(i32::MAX as usize) as i32)
-                    .min(bottom);
-                let target_col = cursor.column.0.saturating_add(cols);
-                self.goto(target_line, target_col);
-            }
-            self.mark_fully_damaged();
+        if let Some(cmd) = self.assemble_kitty_graphics(bytes) {
+            self.handle_assembled_kitty_graphics(cmd);
         }
+    }
+
+    #[inline]
+    pub(crate) fn assemble_kitty_graphics(&mut self, bytes: &[u8]) -> Option<GraphicsCommand>
+    where
+        T: EventListener,
+    {
+        let cmd = GraphicsCommand::parse(bytes)?;
+        let display_offset = self.grid.display_offset();
+        let screen_lines = self.screen_lines();
+        Arc::make_mut(&mut self.graphics).set_viewport(display_offset, screen_lines);
+        match Arc::make_mut(&mut self.graphics).assemble_chunk(cmd) {
+            Ok(ready) => ready,
+            Err(reply) => {
+                if let Some(reply) = reply {
+                    self.event_proxy.send_event(Event::PtyWrite(reply));
+                }
+                self.mark_fully_damaged();
+                None
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn graphics_context(&self) -> (Point, f32, f32, u64) {
+        (self.grid.cursor.point, self.cell_width, self.cell_height, self.graphics.generation())
+    }
+
+    #[inline]
+    pub(crate) fn handle_assembled_kitty_graphics(&mut self, cmd: GraphicsCommand)
+    where
+        T: EventListener,
+    {
+        let cursor = self.grid.cursor.point;
+        let display_offset = self.grid.display_offset();
+        let screen_lines = self.screen_lines();
+        Arc::make_mut(&mut self.graphics).set_viewport(display_offset, screen_lines);
+        let (reply, advance) = Arc::make_mut(&mut self.graphics).process_assembled_command(
+            cmd,
+            cursor,
+            self.cell_width,
+            self.cell_height,
+        );
+        self.finish_kitty_graphics(cursor, reply, advance);
+    }
+
+    #[inline]
+    pub(crate) fn apply_decoded_kitty_graphics(
+        &mut self,
+        cmd: GraphicsCommand,
+        decoded: Result<DecodedImage, &'static str>,
+        cursor: Point,
+        cell_width: f32,
+        cell_height: f32,
+        generation: u64,
+    ) where
+        T: EventListener,
+    {
+        if self.graphics.generation() != generation {
+            return;
+        }
+        let display_offset = self.grid.display_offset();
+        let screen_lines = self.screen_lines();
+        Arc::make_mut(&mut self.graphics).set_viewport(display_offset, screen_lines);
+        let (reply, advance) = Arc::make_mut(&mut self.graphics).apply_decoded_command(
+            cmd,
+            decoded,
+            cursor,
+            cell_width,
+            cell_height,
+        );
+        self.finish_kitty_graphics(cursor, reply, advance);
+    }
+
+    fn finish_kitty_graphics(
+        &mut self,
+        cursor: Point,
+        reply: Option<String>,
+        advance: Option<(usize, usize, bool)>,
+    ) where
+        T: EventListener,
+    {
+        if let Some(reply) = reply {
+            self.event_proxy.send_event(Event::PtyWrite(reply));
+        }
+        if let Some((cols, lines, _)) = advance {
+            // Kitty moves the cursor right by the placement width and down by its height,
+            // scrolling when that would move it past the bottom of the screen.
+            let screen_lines = self.screen_lines();
+            let lines_i32 = i32::try_from(lines).unwrap_or(i32::MAX);
+            let desired_line = cursor.line.0.saturating_add(lines_i32);
+            let bottom = screen_lines as i32 - 1;
+            let overflow = desired_line.saturating_sub(bottom).max(0) as usize;
+            let region_lines = (self.scroll_region.end - self.scroll_region.start).0.max(0) as usize;
+            let scroll_lines = overflow.min(region_lines);
+            if scroll_lines > 0 {
+                self.scroll_up(scroll_lines);
+            }
+            let target_line = desired_line
+                .saturating_sub(scroll_lines.min(i32::MAX as usize) as i32)
+                .min(bottom);
+            let target_col = cursor.column.0.saturating_add(cols);
+            self.goto(target_line, target_col);
+        }
+        self.mark_fully_damaged();
     }
 
     #[inline]

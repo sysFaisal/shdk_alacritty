@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -36,6 +36,20 @@ pub enum Medium {
     SharedMemory,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    Zlib,
+    Unsupported,
+}
+
+/// Decoded, premultiplied RGBA image payload ready to store and upload to OpenGL.
+#[derive(Debug)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GraphicsCommand {
     pub action: Option<Action>,
@@ -62,6 +76,9 @@ pub struct GraphicsCommand {
     pub image_number: u32,     // I= number of images for d=n/N
     pub src_width: u32,        // w= crop width
     pub src_height: u32,       // h= crop height
+    pub compression: Option<Compression>, // o= compression (only "z" supported)
+    pub query_action: Option<char>,       // e= feature query target action
+    pub query_keys: Vec<(String, String)>, // non-empty only for e= feature queries
     pub payload: Vec<u8>,
 }
 
@@ -98,11 +115,15 @@ impl GraphicsCommand {
             image_number: 0,
             src_width: 0,
             src_height: 0,
+            compression: None,
+            query_action: None,
+            query_keys: Vec::new(),
             payload: payload.to_vec(),
         };
 
         if !control.is_empty() {
             let control_str = std::str::from_utf8(control).ok()?;
+            let collect_query = control_str.split(',').any(|p| p.trim_start().starts_with("e="));
             for part in control_str.split(',') {
                 if part.is_empty() {
                     continue;
@@ -110,6 +131,10 @@ impl GraphicsCommand {
                 let mut kv = part.splitn(2, '=');
                 let key = kv.next()?.trim();
                 let val = kv.next().unwrap_or("").trim();
+
+                if collect_query && key != "a" && key != "e" && key != "i" && key != "I" {
+                    cmd.query_keys.push((key.to_string(), val.to_string()));
+                }
 
                 match key {
                     "a" => {
@@ -161,6 +186,14 @@ impl GraphicsCommand {
                     "q" => cmd.quiet = val.parse().unwrap_or(0),
                     "C" => cmd.cursor_movement = val == "1",
                     "U" => cmd.unicode_placement = val == "1",
+                    "o" => {
+                        cmd.compression = match val {
+                            "" => None,
+                            "z" => Some(Compression::Zlib),
+                            _ => Some(Compression::Unsupported),
+                        };
+                    },
+                    "e" => cmd.query_action = val.chars().next(),
                     _ => {},
                 }
             }
@@ -194,6 +227,8 @@ pub struct ImagePlacement {
     pub src_y: u32,
     pub src_w: u32,
     pub src_h: u32,
+    pub cell_x_offset: u16,
+    pub cell_y_offset: u16,
 }
 
 /// Return freed heap pages to the OS on glibc systems after large image removals.
@@ -222,6 +257,7 @@ pub fn placement_visible(
 pub struct VirtualPlacement {
     pub columns: usize,
     pub lines: usize,
+    pub z_index: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,6 +285,7 @@ pub struct GraphicsState {
     display_offset: usize,
     screen_lines: usize,
     memory_limit: usize,
+    generation: u64,
 }
 
 impl GraphicsState {
@@ -359,9 +396,15 @@ impl GraphicsState {
         self.virtual_placements.clear();
         self.chunk_buffer = None;
         self.total_pixels_bytes = 0;
+        self.generation = self.generation.wrapping_add(1);
         if had_images {
             trim_heap();
         }
+    }
+
+    /// Monotonic counter incremented whenever `clear()` discards graphics state.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Remove placements of `image_id`, or only the one with `placement_id` when nonzero.
@@ -439,34 +482,34 @@ impl GraphicsState {
         self.placements.push(placement);
     }
 
-    /// Process a parsed command. Returns an optional PTY response string.
-    pub fn process_command(
+    /// Assemble chunked uploads (`m=1`). Returns `Ok(Some(cmd))` when a command
+    /// is complete, `Ok(None)` when buffered waiting for more chunks, or
+    /// `Err(reply)` when the chunk buffer exceeded `MAX_GRAPHICS_PAYLOAD_SIZE`.
+    pub fn assemble_chunk(
         &mut self,
         cmd: GraphicsCommand,
-        cursor: Point,
-        cell_width: f32,
-        cell_height: f32,
-    ) -> (Option<String>, Option<(usize, usize, bool)>) {
-        // Handle chunking
+    ) -> Result<Option<GraphicsCommand>, Option<String>> {
         if cmd.more {
             let current_len = self.chunk_buffer.as_ref().map_or(0, |buf| buf.payload.len());
             let total_len = current_len.saturating_add(cmd.payload.len());
             if total_len > MAX_GRAPHICS_PAYLOAD_SIZE {
                 let id = self.chunk_buffer.as_ref().map_or(cmd.id, |buf| buf.id);
+                let image_number =
+                    self.chunk_buffer.as_ref().map_or(cmd.image_number, |buf| buf.image_number);
                 self.chunk_buffer = None;
-                let reply = if id > 0 && cmd.quiet < 2 {
-                    Some(format!("\x1b_Gi={id};EINVAL: payload too large\x1b\\"))
+                let reply = if (id > 0 || image_number > 0) && cmd.quiet < 2 {
+                    Some(format_response(id, image_number, "EINVAL: payload too large"))
                 } else {
                     None
                 };
-                return (reply, None);
+                return Err(reply);
             }
             if let Some(buf) = &mut self.chunk_buffer {
                 buf.payload.extend_from_slice(&cmd.payload);
             } else {
                 self.chunk_buffer = Some(cmd);
             }
-            return (None, None);
+            return Ok(None);
         }
 
         let full_cmd = if let Some(mut buf) = self.chunk_buffer.take() {
@@ -476,14 +519,58 @@ impl GraphicsState {
         } else {
             cmd
         };
+        Ok(Some(full_cmd))
+    }
 
+    /// Process a parsed command. Returns an optional PTY response string and cursor advance.
+    pub fn process_command(
+        &mut self,
+        cmd: GraphicsCommand,
+        cursor: Point,
+        cell_width: f32,
+        cell_height: f32,
+    ) -> (Option<String>, Option<(usize, usize, bool)>) {
+        let full_cmd = match self.assemble_chunk(cmd) {
+            Ok(Some(cmd)) => cmd,
+            Ok(None) => return (None, None),
+            Err(reply) => return (reply, None),
+        };
+        self.process_assembled_command(full_cmd, cursor, cell_width, cell_height)
+    }
+
+    /// Process a command whose chunked payload has already been assembled.
+    pub fn process_assembled_command(
+        &mut self,
+        full_cmd: GraphicsCommand,
+        cursor: Point,
+        cell_width: f32,
+        cell_height: f32,
+    ) -> (Option<String>, Option<(usize, usize, bool)>) {
         let action = full_cmd.action.unwrap_or(Action::Transmit);
 
         match action {
             Action::Query => {
-                let id = full_cmd.id;
-                let response = format!("\x1b_Gi={id};OK\x1b\\");
-                (Some(response), None)
+                if full_cmd.query_action.is_some() {
+                    let response = feature_query_response(&full_cmd);
+                    return (Some(response), None);
+                }
+                match decode_payload(&full_cmd) {
+                    Ok(_) => {
+                        let reply = (full_cmd.quiet == 0)
+                            .then(|| format_response(full_cmd.id, full_cmd.image_number, "OK"));
+                        (reply, None)
+                    },
+                    Err(e) => {
+                        let reply = (full_cmd.quiet < 2).then(|| {
+                            format_response(
+                                full_cmd.id,
+                                full_cmd.image_number,
+                                &format!("EINVAL: {e}"),
+                            )
+                        });
+                        (reply, None)
+                    },
+                }
             },
             Action::Delete => {
                 let bytes_before = self.total_pixels_bytes;
@@ -653,7 +740,7 @@ impl GraphicsState {
                     if full_cmd.unicode_placement {
                         self.virtual_placements.insert(
                             (id, full_cmd.placement_id),
-                            VirtualPlacement { columns: cols, lines },
+                            VirtualPlacement { columns: cols, lines, z_index: full_cmd.z_index },
                         );
                     } else {
                         self.push_placement(ImagePlacement {
@@ -668,10 +755,12 @@ impl GraphicsState {
                             src_y: full_cmd.y_offset,
                             src_w: full_cmd.src_width,
                             src_h: full_cmd.src_height,
+                            cell_x_offset: full_cmd.cell_x_offset,
+                            cell_y_offset: full_cmd.cell_y_offset,
                         });
                     }
                     let reply = if full_cmd.quiet == 0 {
-                        Some(format!("\x1b_Gi={id};OK\x1b\\"))
+                        Some(format_response(id, full_cmd.image_number, "OK"))
                     } else {
                         None
                     };
@@ -679,7 +768,7 @@ impl GraphicsState {
                     (reply, cursor_advance)
                 } else {
                     let reply = if full_cmd.quiet < 2 {
-                        Some(format!("\x1b_Gi={id};ENOENT\x1b\\"))
+                        Some(format_response(id, full_cmd.image_number, "ENOENT"))
                     } else {
                         None
                     };
@@ -687,133 +776,238 @@ impl GraphicsState {
                 }
             },
             Action::Transmit | Action::TransmitAndDisplay => {
-                let (width, height, mut pixels) = match decode_payload(&full_cmd) {
-                    Ok(res) => res,
-                    Err(e) => {
-                        debug!("Kitty graphics decode error: {e}");
-                        let id = full_cmd.id;
-                        let reply = if id > 0 && full_cmd.quiet < 2 {
-                            Some(format!("\x1b_Gi={id};EINVAL: {e}\x1b\\"))
-                        } else {
-                            None
-                        };
-                        return (reply, None);
-                    },
-                };
-
-                premultiply_alpha(&mut pixels);
-
-                let image_id = if full_cmd.id == 0 {
-                    self.next_auto_id += 1;
-                    self.next_auto_id
-                } else {
-                    full_cmd.id
-                };
-
-                self.next_image_version = self.next_image_version.wrapping_add(1);
-                let pixel_len = pixels.len();
-                if let Some(old) = self.images.insert(
-                    image_id,
-                    StoredImage {
-                        id: image_id,
-                        width,
-                        height,
-                        pixels: Arc::from(pixels),
-                        version: self.next_image_version,
-                    },
-                ) {
-                    self.total_pixels_bytes =
-                        self.total_pixels_bytes.saturating_sub(old.pixels.len());
-                }
-                self.total_pixels_bytes += pixel_len;
-
-                // Evict older unreferenced images first if the memory budget is exceeded.
-                let memory_limit = self.memory_limit();
-                if self.total_pixels_bytes > memory_limit {
-                    let bytes_before_evict = self.total_pixels_bytes;
-                    let mut unpinned: Vec<(u32, u64)> = self
-                        .images
-                        .iter()
-                        .filter(|&(&id, _)| {
-                            id != image_id
-                                && !self.placements.iter().any(|p| p.image_id == id)
-                                && !self.virtual_placements.keys().any(|&(vid, _)| vid == id)
-                        })
-                        .map(|(&id, img)| (id, img.version))
-                        .collect();
-                    unpinned.sort_by_key(|&(_, version)| version);
-                    for (unpinned_id, _) in unpinned {
-                        if self.total_pixels_bytes <= memory_limit {
-                            break;
-                        }
-                        if let Some(removed) = self.images.remove(&unpinned_id) {
-                            self.total_pixels_bytes =
-                                self.total_pixels_bytes.saturating_sub(removed.pixels.len());
-                        }
-                    }
-                    if bytes_before_evict.saturating_sub(self.total_pixels_bytes)
-                        >= 1024 * 1024
-                    {
-                        trim_heap();
-                    }
-                }
-
-                let cursor_advance = if action == Action::TransmitAndDisplay {
-                    let src_w = if full_cmd.src_width > 0 {
-                        full_cmd.src_width
-                    } else {
-                        width.saturating_sub(full_cmd.x_offset).max(1)
-                    };
-                    let src_h = if full_cmd.src_height > 0 {
-                        full_cmd.src_height
-                    } else {
-                        height.saturating_sub(full_cmd.y_offset).max(1)
-                    };
-                    let (cols, lines) = compute_dimensions(
-                        src_w,
-                        src_h,
-                        full_cmd.columns,
-                        full_cmd.lines,
-                        cell_width,
-                        cell_height,
-                    );
-                    
-                    if full_cmd.unicode_placement {
-                        self.virtual_placements.insert(
-                            (image_id, full_cmd.placement_id),
-                            VirtualPlacement { columns: cols, lines },
-                        );
-                        None // Don't move cursor for U=1
-                    } else {
-                        self.push_placement(ImagePlacement {
-                            image_id,
-                            placement_id: full_cmd.placement_id,
-                            line: cursor.line,
-                            column: cursor.column,
-                            columns: cols,
-                            lines,
-                            z_index: full_cmd.z_index,
-                            src_x: full_cmd.x_offset,
-                            src_y: full_cmd.y_offset,
-                            src_w: full_cmd.src_width,
-                            src_h: full_cmd.src_height,
-                        });
-                        (!full_cmd.cursor_movement).then_some((cols, lines, false))
-                    }
-                } else {
-                    None
-                };
-
-                let reply = if full_cmd.quiet == 0 {
-                    Some(format!("\x1b_Gi={image_id};OK\x1b\\"))
-                } else {
-                    None
-                };
-
-                (reply, cursor_advance)
+                let decoded = decode_command_payload(&full_cmd);
+                self.apply_decoded_command(full_cmd, decoded, cursor, cell_width, cell_height)
             },
         }
     }
+
+    /// Apply a pre-decoded `Transmit` or `TransmitAndDisplay` command to terminal state.
+    pub fn apply_decoded_command(
+        &mut self,
+        full_cmd: GraphicsCommand,
+        decoded: Result<DecodedImage, &'static str>,
+        cursor: Point,
+        cell_width: f32,
+        cell_height: f32,
+    ) -> (Option<String>, Option<(usize, usize, bool)>) {
+        let action = full_cmd.action.unwrap_or(Action::Transmit);
+        let DecodedImage { width, height, pixels } = match decoded {
+            Ok(res) => res,
+            Err(e) => {
+                debug!("Kitty graphics decode error: {e}");
+                let id = full_cmd.id;
+                let reply = if (id > 0 || full_cmd.image_number > 0) && full_cmd.quiet < 2 {
+                    Some(format_response(id, full_cmd.image_number, &format!("EINVAL: {e}")))
+                } else {
+                    None
+                };
+                return (reply, None);
+            },
+        };
+
+        let image_id = if full_cmd.id == 0 {
+            self.next_auto_id += 1;
+            self.next_auto_id
+        } else {
+            full_cmd.id
+        };
+
+        self.next_image_version = self.next_image_version.wrapping_add(1);
+        let pixel_len = pixels.len();
+        if let Some(old) = self.images.insert(
+            image_id,
+            StoredImage {
+                id: image_id,
+                width,
+                height,
+                pixels: Arc::from(pixels),
+                version: self.next_image_version,
+            },
+        ) {
+            self.total_pixels_bytes =
+                self.total_pixels_bytes.saturating_sub(old.pixels.len());
+        }
+        self.total_pixels_bytes += pixel_len;
+
+        // Evict older unreferenced images first if the memory budget is exceeded.
+        let memory_limit = self.memory_limit();
+        if self.total_pixels_bytes > memory_limit {
+            let bytes_before_evict = self.total_pixels_bytes;
+            let mut unpinned: Vec<(u32, u64)> = self
+                .images
+                .iter()
+                .filter(|&(&id, _)| {
+                    id != image_id
+                        && !self.placements.iter().any(|p| p.image_id == id)
+                        && !self.virtual_placements.keys().any(|&(vid, _)| vid == id)
+                })
+                .map(|(&id, img)| (id, img.version))
+                .collect();
+            unpinned.sort_by_key(|&(_, version)| version);
+            for (unpinned_id, _) in unpinned {
+                if self.total_pixels_bytes <= memory_limit {
+                    break;
+                }
+                if let Some(removed) = self.images.remove(&unpinned_id) {
+                    self.total_pixels_bytes =
+                        self.total_pixels_bytes.saturating_sub(removed.pixels.len());
+                }
+            }
+            if bytes_before_evict.saturating_sub(self.total_pixels_bytes) >= 1024 * 1024 {
+                trim_heap();
+            }
+        }
+
+        let cursor_advance = if action == Action::TransmitAndDisplay {
+            let src_w = if full_cmd.src_width > 0 {
+                full_cmd.src_width
+            } else {
+                width.saturating_sub(full_cmd.x_offset).max(1)
+            };
+            let src_h = if full_cmd.src_height > 0 {
+                full_cmd.src_height
+            } else {
+                height.saturating_sub(full_cmd.y_offset).max(1)
+            };
+            let (cols, lines) = compute_dimensions(
+                src_w,
+                src_h,
+                full_cmd.columns,
+                full_cmd.lines,
+                cell_width,
+                cell_height,
+            );
+
+            if full_cmd.unicode_placement {
+                self.virtual_placements.insert(
+                    (image_id, full_cmd.placement_id),
+                    VirtualPlacement { columns: cols, lines, z_index: full_cmd.z_index },
+                );
+                None // Don't move cursor for U=1
+            } else {
+                self.push_placement(ImagePlacement {
+                    image_id,
+                    placement_id: full_cmd.placement_id,
+                    line: cursor.line,
+                    column: cursor.column,
+                    columns: cols,
+                    lines,
+                    z_index: full_cmd.z_index,
+                    src_x: full_cmd.x_offset,
+                    src_y: full_cmd.y_offset,
+                    src_w: full_cmd.src_width,
+                    src_h: full_cmd.src_height,
+                    cell_x_offset: full_cmd.cell_x_offset,
+                    cell_y_offset: full_cmd.cell_y_offset,
+                });
+                (!full_cmd.cursor_movement).then_some((cols, lines, false))
+            }
+        } else {
+            None
+        };
+
+        let reply = if full_cmd.quiet == 0 {
+            Some(format_response(image_id, full_cmd.image_number, "OK"))
+        } else {
+            None
+        };
+
+        (reply, cursor_advance)
+    }
+}
+
+/// Whether a completed graphics command should be decoded on a background worker thread.
+pub fn should_decode_async(cmd: &GraphicsCommand) -> bool {
+    let action = cmd.action.unwrap_or(Action::Transmit);
+    if !matches!(action, Action::Transmit | Action::TransmitAndDisplay) {
+        return false;
+    }
+    cmd.format == Some(Format::Png)
+        || matches!(cmd.medium, Some(Medium::File | Medium::TempFile | Medium::SharedMemory))
+        || cmd.compression == Some(Compression::Zlib)
+        || cmd.payload.len() >= 64 * 1024
+}
+
+/// Decode and premultiply a `GraphicsCommand` payload without touching terminal state.
+pub fn decode_command_payload(cmd: &GraphicsCommand) -> Result<DecodedImage, &'static str> {
+    let (width, height, mut pixels) = decode_payload(cmd)?;
+    premultiply_alpha(&mut pixels);
+    Ok(DecodedImage { width, height, pixels })
+}
+
+fn format_response(id: u32, image_number: u32, body: &str) -> String {
+    if image_number > 0 {
+        if id > 0 {
+            format!("\x1b_Gi={id},I={image_number};{body}\x1b\\")
+        } else {
+            format!("\x1b_GI={image_number};{body}\x1b\\")
+        }
+    } else {
+        format!("\x1b_Gi={id};{body}\x1b\\")
+    }
+}
+
+/// Build a Kitty 0.50 `e=` feature query response echoing only supported keys.
+fn feature_query_response(cmd: &GraphicsCommand) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if cmd.id > 0 {
+        parts.push(format!("i={}", cmd.id));
+    }
+    if cmd.image_number > 0 {
+        parts.push(format!("I={}", cmd.image_number));
+    }
+
+    let Some(target) = cmd.query_action else {
+        return format!("\x1b_G{};OK\x1b\\", parts.join(","));
+    };
+    let action_supported = matches!(target, 't' | 'T' | 'p' | 'd' | 'q');
+    if !action_supported {
+        return format!("\x1b_G{};OK\x1b\\", parts.join(","));
+    }
+
+    parts.push(format!("e={target}"));
+    for (key, val) in &cmd.query_keys {
+        if val.is_empty() {
+            continue;
+        }
+        let supported = match key.as_str() {
+            "t" => matches!(val.as_str(), "d" | "f" | "t" | "s"),
+            "f" => matches!(val.as_str(), "24" | "32" | "100"),
+            "o" => val == "z",
+            "U" | "C" => val == "1",
+            "d" => matches!(
+                val.as_str(),
+                "a" | "A"
+                    | "i"
+                    | "I"
+                    | "n"
+                    | "N"
+                    | "p"
+                    | "P"
+                    | "q"
+                    | "Q"
+                    | "c"
+                    | "C"
+                    | "x"
+                    | "X"
+                    | "y"
+                    | "Y"
+                    | "z"
+                    | "Z"
+                    | "r"
+                    | "R"
+            ),
+            "p" | "s" | "v" | "w" | "h" | "x" | "y" | "X" | "Y" | "c" | "r" | "z" | "S" | "O"
+            | "m" | "q" => true,
+            _ => false,
+        };
+        if supported {
+            parts.push(format!("{key}={val}"));
+        }
+    }
+
+    format!("\x1b_G{};OK\x1b\\", parts.join(","))
 }
 
 fn compute_dimensions(
@@ -863,7 +1057,7 @@ fn decode_base64(payload: &[u8]) -> Result<Vec<u8>, &'static str> {
 
 fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static str> {
     let medium = cmd.medium.unwrap_or(Medium::Direct);
-    let mut raw_bytes = match medium {
+    let raw_bytes = match medium {
         Medium::Direct => decode_base64(&cmd.payload)?,
         Medium::File | Medium::TempFile => {
             const FILE_READ_ERROR: &str = "File read failed";
@@ -874,24 +1068,40 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
             if is_sensitive_path(&canonical) {
                 return Err(FILE_READ_ERROR);
             }
-            #[cfg(target_family = "unix")]
-            let file = {
-                use std::os::unix::fs::OpenOptionsExt;
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-                    .open(&canonical)
-                    .map_err(|_| FILE_READ_ERROR)?
+            let mut file = {
+                #[cfg(target_family = "unix")]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                        .open(&canonical)
+                        .map_err(|_| FILE_READ_ERROR)?
+                }
+                #[cfg(not(target_family = "unix"))]
+                {
+                    std::fs::File::open(&canonical).map_err(|_| FILE_READ_ERROR)?
+                }
             };
-            #[cfg(not(target_family = "unix"))]
-            let file = std::fs::File::open(&canonical).map_err(|_| FILE_READ_ERROR)?;
             let metadata = file.metadata().map_err(|_| FILE_READ_ERROR)?;
             if !metadata.is_file() {
                 return Err(FILE_READ_ERROR);
             }
             let limit = MAX_GRAPHICS_PAYLOAD_SIZE;
+            if cmd.data_sz as usize > limit {
+                return Err(FILE_READ_ERROR);
+            }
+            if cmd.data_offset > 0 {
+                file.seek(SeekFrom::Start(u64::from(cmd.data_offset)))
+                    .map_err(|_| FILE_READ_ERROR)?;
+            }
             let mut data = Vec::new();
-            file.take(limit as u64 + 1).read_to_end(&mut data).map_err(|_| FILE_READ_ERROR)?;
+            let read_cap = if cmd.data_sz > 0 {
+                cmd.data_sz as u64
+            } else {
+                limit as u64 + 1
+            };
+            file.take(read_cap).read_to_end(&mut data).map_err(|_| FILE_READ_ERROR)?;
             if data.len() > limit {
                 return Err(FILE_READ_ERROR);
             }
@@ -905,8 +1115,22 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
                 decode_base64(&cmd.payload).map_err(|_| "Base64 decode failed for SHM name")?;
             let name_str = std::str::from_utf8(&name_bytes).map_err(|_| "Invalid SHM name")?;
             let name = name_str.trim();
-            read_shm(name, cmd.data_sz as usize)?
+            read_shm(name, cmd.data_sz as usize, cmd.data_offset as usize)?
         },
+    };
+
+    if raw_bytes.len() > MAX_GRAPHICS_PAYLOAD_SIZE {
+        return Err("Payload size exceeds maximum limit");
+    }
+
+    let mut raw_bytes = match cmd.compression {
+        None => raw_bytes,
+        Some(Compression::Zlib) => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
+            &raw_bytes,
+            MAX_GRAPHICS_PAYLOAD_SIZE,
+        )
+        .map_err(|_| "Zlib decompression failed")?,
+        Some(Compression::Unsupported) => return Err("Unsupported compression"),
     };
 
     if raw_bytes.len() > MAX_GRAPHICS_PAYLOAD_SIZE {
@@ -973,7 +1197,7 @@ fn temp_file_deletable(path: &Path) -> bool {
 }
 
 #[cfg(target_family = "unix")]
-fn read_shm(name: &str, hint_size: usize) -> Result<Vec<u8>, &'static str> {
+fn read_shm(name: &str, hint_size: usize, offset: usize) -> Result<Vec<u8>, &'static str> {
     use std::ffi::CString;
     let cname = CString::new(name).map_err(|_| "Invalid SHM name")?;
     unsafe {
@@ -991,7 +1215,7 @@ fn read_shm(name: &str, hint_size: usize) -> Result<Vec<u8>, &'static str> {
         let size = if stat.st_size > 0 {
             stat.st_size as usize
         } else if hint_size > 0 {
-            hint_size
+            offset.saturating_add(hint_size)
         } else {
             libc::close(fd);
             return Err("SHM has zero size");
@@ -1001,6 +1225,19 @@ fn read_shm(name: &str, hint_size: usize) -> Result<Vec<u8>, &'static str> {
             libc::close(fd);
             return Err("SHM payload size exceeds maximum limit");
         }
+        if offset > size {
+            libc::close(fd);
+            return Err("SHM offset out of bounds");
+        }
+        let end = if hint_size > 0 {
+            let Some(end) = offset.checked_add(hint_size).filter(|&e| e <= size) else {
+                libc::close(fd);
+                return Err("SHM offset/size out of bounds");
+            };
+            end
+        } else {
+            size
+        };
 
         let ptr = libc::mmap(
             std::ptr::null_mut(),
@@ -1016,7 +1253,7 @@ fn read_shm(name: &str, hint_size: usize) -> Result<Vec<u8>, &'static str> {
             return Err("mmap of SHM failed");
         }
 
-        let data = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
+        let data = std::slice::from_raw_parts(ptr as *const u8, size)[offset..end].to_vec();
         libc::munmap(ptr, size);
         // Unlink so yazi knows we consumed it
         libc::shm_unlink(cname.as_ptr());
@@ -1025,7 +1262,7 @@ fn read_shm(name: &str, hint_size: usize) -> Result<Vec<u8>, &'static str> {
 }
 
 #[cfg(not(target_family = "unix"))]
-fn read_shm(_name: &str, _hint_size: usize) -> Result<Vec<u8>, &'static str> {
+fn read_shm(_name: &str, _hint_size: usize, _offset: usize) -> Result<Vec<u8>, &'static str> {
     Err("Shared memory transport is not supported on this platform")
 }
 
@@ -1535,6 +1772,8 @@ mod tests {
             src_y: 0,
             src_w: 0,
             src_h: 0,
+            cell_x_offset: 0,
+            cell_y_offset: 0,
         };
         assert!(placement_visible(&p, 0, 24), "partially visible above viewport");
         p.line = Line(-5);
@@ -1698,5 +1937,127 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         assert!(res.is_err(), "FIFO file medium must fail immediately without blocking");
+    }
+
+    #[test]
+    fn test_stream_parser_split_and_edge_cases() {
+        // Split across every possible byte boundary (ESC, _, G, payload, ESC, \, BEL).
+        let input = b"A\x1b_Ga=t;XY\x1b\\B\x1b_Zhi\x1b_Ga=q;1\x1b2\x07C\x1b_Gunterm";
+        let mut parser = GraphicsStreamParser::new();
+        let mut text = Vec::new();
+        let mut graphics = Vec::new();
+        for b in input {
+            parser.advance(std::slice::from_ref(b), |item| match item {
+                GraphicsStreamItem::Text(t) => text.extend_from_slice(t),
+                GraphicsStreamItem::Graphics(g) => graphics.push(g),
+            });
+        }
+        assert_eq!(text, b"AB\x1b_ZhiC");
+        assert_eq!(graphics.len(), 2);
+        assert_eq!(graphics[0], b"a=t;XY");
+        // Embedded ESC followed by non-backslash stays inside payload until BEL.
+        assert_eq!(graphics[1], b"a=q;1\x1b2");
+    }
+
+    #[test]
+    fn test_memory_cap_evicts_oldest_unreferenced_only() {
+        let mut state = GraphicsState::new();
+        // 1x1 RGBA = 4 bytes; cap = 8 bytes.
+        state.set_memory_limit(8);
+
+        // Image 1: referenced by placement (pinned).
+        let c1 = GraphicsCommand::parse(b"a=T,f=32,s=1,v=1,i=1,q=2;/wAA/w==").unwrap();
+        state.process_command(c1, Point::default(), 10.0, 20.0);
+        // Image 2: unreferenced.
+        let c2 = GraphicsCommand::parse(b"a=t,f=32,s=1,v=1,i=2,q=2;AAAAAA==").unwrap();
+        state.process_command(c2, Point::default(), 10.0, 20.0);
+        // Image 3: triggers cap (12 > 8 bytes); image 2 must be evicted, image 1 kept.
+        let c3 = GraphicsCommand::parse(b"a=t,f=32,s=1,v=1,i=3,q=2;AAAAAA==").unwrap();
+        state.process_command(c3, Point::default(), 10.0, 20.0);
+
+        assert!(state.images().contains_key(&1), "referenced image must stay");
+        assert!(!state.images().contains_key(&2), "oldest unreferenced image must evict");
+        assert!(state.images().contains_key(&3), "newest image must stay");
+    }
+
+    #[test]
+    fn test_subcell_offset_and_virtual_z_index() {
+        let mut state = GraphicsState::new();
+        let c = GraphicsCommand::parse(b"a=T,f=32,s=1,v=1,i=1,X=5,Y=7,z=-3,q=2;/wAA/w==").unwrap();
+        state.process_command(c, Point::default(), 10.0, 20.0);
+        assert_eq!(state.placements()[0].cell_x_offset, 5);
+        assert_eq!(state.placements()[0].cell_y_offset, 7);
+        assert_eq!(state.placements()[0].z_index, -3);
+
+        let v = GraphicsCommand::parse(b"a=p,i=1,p=9,c=2,r=2,U=1,z=-5,q=2").unwrap();
+        state.process_command(v, Point::default(), 10.0, 20.0);
+        assert_eq!(state.virtual_placement(1, 9).unwrap().z_index, -5);
+    }
+
+    #[test]
+    fn test_file_offset_and_size() {
+        let path = std::env::temp_dir().join(format!(
+            "shdk_alacritty_offset_test_{}.bin",
+            std::process::id()
+        ));
+        // 3 garbage prefix bytes, 4 RGBA bytes, 2 trailing bytes.
+        std::fs::write(&path, [1u8, 2, 3, 10, 20, 30, 255, 99, 98]).unwrap();
+        let payload = Base64.encode(path.to_str().unwrap().as_bytes());
+        let raw = format!("a=t,t=f,f=32,s=1,v=1,O=3,S=4,i=1;{payload}");
+        let cmd = GraphicsCommand::parse(raw.as_bytes()).unwrap();
+        let res = decode_payload(&cmd);
+        let _ = std::fs::remove_file(&path);
+
+        let (w, h, pixels) = res.expect("file offset/size read must succeed");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(pixels, vec![10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn test_zlib_compression_and_unsupported() {
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&[255, 0, 128, 255], 6);
+        let payload = Base64.encode(&compressed);
+        let raw = format!("a=t,f=32,s=1,v=1,o=z,i=1,q=0;{payload}");
+        let cmd = GraphicsCommand::parse(raw.as_bytes()).unwrap();
+        let mut state = GraphicsState::new();
+        let (reply, _) = state.process_command(cmd, Point::default(), 10.0, 20.0);
+        assert_eq!(reply.as_deref(), Some("\x1b_Gi=1;OK\x1b\\"));
+        assert_eq!(state.images().get(&1).unwrap().pixels.as_ref(), &[255, 0, 128, 255]);
+
+        let bad = GraphicsCommand::parse(b"a=t,f=32,s=1,v=1,o=x,i=2,q=0;AAAAAA==").unwrap();
+        let (bad_reply, _) = state.process_command(bad, Point::default(), 10.0, 20.0);
+        assert!(bad_reply.unwrap().contains("EINVAL"));
+    }
+
+    #[test]
+    fn test_query_validation_feature_query_and_image_number() {
+        let mut state = GraphicsState::new();
+
+        // Valid query does not store image.
+        let ok_q = GraphicsCommand::parse(b"a=q,i=10,f=32,s=1,v=1;/wAA/w==").unwrap();
+        let (rep, _) = state.process_command(ok_q, Point::default(), 10.0, 20.0);
+        assert_eq!(rep.as_deref(), Some("\x1b_Gi=10;OK\x1b\\"));
+        assert!(state.images().is_empty());
+
+        // Invalid query returns EINVAL.
+        let bad_q = GraphicsCommand::parse(b"a=q,i=11,f=32,s=10,v=10;AA==").unwrap();
+        let (rep, _) = state.process_command(bad_q, Point::default(), 10.0, 20.0);
+        assert!(rep.unwrap().starts_with("\x1b_Gi=11;EINVAL:"));
+
+        // Feature query echoes only supported keys.
+        let feat_q = GraphicsCommand::parse(b"a=q,i=12,e=T,U=1,o=z,f=100,t=s,P=9").unwrap();
+        let (rep, _) = state.process_command(feat_q, Point::default(), 10.0, 20.0);
+        let rep = rep.unwrap();
+        assert_eq!(rep, "\x1b_Gi=12,e=T,U=1,o=z,f=100,t=s;OK\x1b\\");
+
+        // Unsupported action omits e=.
+        let unsup = GraphicsCommand::parse(b"a=q,i=13,e=f,U=1").unwrap();
+        let (rep, _) = state.process_command(unsup, Point::default(), 10.0, 20.0);
+        assert_eq!(rep.as_deref(), Some("\x1b_Gi=13;OK\x1b\\"));
+
+        // Image number I= is echoed alongside assigned i= id.
+        let num_cmd = GraphicsCommand::parse(b"a=t,I=42,f=32,s=1,v=1,q=0;/wAA/w==").unwrap();
+        let (rep, _) = state.process_command(num_cmd, Point::default(), 10.0, 20.0);
+        assert_eq!(rep.as_deref(), Some("\x1b_Gi=1,I=42;OK\x1b\\"));
     }
 }
