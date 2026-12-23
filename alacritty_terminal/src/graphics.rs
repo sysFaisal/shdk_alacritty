@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(target_family = "unix")]
 extern crate libc;
@@ -19,13 +20,18 @@ pub enum Action {
     Query,
     Put,
     Delete,
+    Frame,
+    Animate,
+    Compose,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
-    Rgba, // 32
-    Rgb,  // 24
-    Png,  // 100
+    Rgba,         // 32
+    Rgb,          // 24
+    Png,          // 100
+    Indexed,      // 8
+    IndexedAlpha, // 16
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,11 +72,13 @@ pub struct GraphicsCommand {
     pub y_offset: u32,
     pub cell_x_offset: u16,
     pub cell_y_offset: u16,
+    pub bg_color: u32,         // raw Y= (32-bit RGBA background color for a=f)
     pub z_index: i32,
     pub more: bool,
     pub quiet: u8,
     pub cursor_movement: bool, // true = do not move cursor (C=1)
     pub unicode_placement: bool, // U=1 for unicode placeholder mode
+    pub transient: bool,       // N=1 transient usage hint
     pub data_sz: u32,          // S= total size hint (used with t=s)
     pub data_offset: u32,      // O= offset into file/shm
     pub image_number: u32,     // I= number of images for d=n/N
@@ -105,11 +113,13 @@ impl GraphicsCommand {
             y_offset: 0,
             cell_x_offset: 0,
             cell_y_offset: 0,
+            bg_color: 0,
             z_index: 0,
             more: false,
             quiet: 0,
             cursor_movement: false,
             unicode_placement: false,
+            transient: false,
             data_sz: 0,
             data_offset: 0,
             image_number: 0,
@@ -145,6 +155,9 @@ impl GraphicsCommand {
                             "q" => Some(Action::Query),
                             "p" => Some(Action::Put),
                             "d" => Some(Action::Delete),
+                            "f" => Some(Action::Frame),
+                            "a" => Some(Action::Animate),
+                            "c" => Some(Action::Compose),
                             _ => Some(Action::Transmit),
                         };
                     },
@@ -155,6 +168,8 @@ impl GraphicsCommand {
                     "p" => cmd.placement_id = val.parse().unwrap_or(0),
                     "f" => {
                         cmd.format = match val.parse::<u32>().unwrap_or(32) {
+                            8 => Some(Format::Indexed),
+                            16 => Some(Format::IndexedAlpha),
                             24 => Some(Format::Rgb),
                             100 => Some(Format::Png),
                             _ => Some(Format::Rgba),
@@ -180,7 +195,12 @@ impl GraphicsCommand {
                     "x" => cmd.x_offset = val.parse().unwrap_or(0),
                     "y" => cmd.y_offset = val.parse().unwrap_or(0),
                     "X" => cmd.cell_x_offset = val.parse().unwrap_or(0),
-                    "Y" => cmd.cell_y_offset = val.parse().unwrap_or(0),
+                    "Y" => {
+                        let raw: u32 = val.parse().unwrap_or(0);
+                        cmd.bg_color = raw;
+                        cmd.cell_y_offset = raw.min(u16::MAX as u32) as u16;
+                    },
+                    "N" => cmd.transient = val == "1",
                     "z" => cmd.z_index = val.parse().unwrap_or(0),
                     "m" => cmd.more = val == "1",
                     "q" => cmd.quiet = val.parse().unwrap_or(0),
@@ -203,6 +223,22 @@ impl GraphicsCommand {
     }
 }
 
+/// Extra animation frame for a `StoredImage` (root image is frame 1).
+#[derive(Clone, Debug)]
+pub struct AnimationFrame {
+    pub number: u32,
+    pub pixels: Arc<[u8]>,
+    pub gap_ms: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AnimationPlayback {
+    #[default]
+    Stopped,
+    Loading,
+    Running,
+}
+
 /// Decoded image stored in memory.
 #[derive(Clone, Debug)]
 pub struct StoredImage {
@@ -211,6 +247,65 @@ pub struct StoredImage {
     pub height: u32,
     pub pixels: Arc<[u8]>,
     pub version: u64,
+    pub transient: bool,
+    pub root_gap_ms: i32,
+    pub frames: Vec<AnimationFrame>,
+    pub next_frame_number: u32,
+    pub playback: AnimationPlayback,
+    pub current_frame_idx: usize,
+    pub loops_remaining: Option<u32>,
+    pub next_frame_at: Option<Instant>,
+}
+
+impl StoredImage {
+    pub fn frame_count(&self) -> usize {
+        1 + self.frames.len()
+    }
+
+    pub fn active_pixels(&self) -> &Arc<[u8]> {
+        if self.current_frame_idx == 0 {
+            &self.pixels
+        } else {
+            self.frames
+                .get(self.current_frame_idx - 1)
+                .map_or(&self.pixels, |f| &f.pixels)
+        }
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.pixels.len() + self.frames.iter().map(|f| f.pixels.len()).sum::<usize>()
+    }
+
+    fn frame_gap_ms(&self, idx: usize) -> i32 {
+        let raw = if idx == 0 {
+            self.root_gap_ms
+        } else {
+            self.frames.get(idx - 1).map_or(0, |f| f.gap_ms)
+        };
+        if raw < 0 {
+            0
+        } else if raw == 0 {
+            40
+        } else {
+            raw
+        }
+    }
+
+    fn frame_index_by_number(&self, number: u32) -> Option<usize> {
+        if number == 1 {
+            Some(0)
+        } else {
+            self.frames.iter().position(|f| f.number == number).map(|i| i + 1)
+        }
+    }
+
+    fn frame_pixels(&self, idx: usize) -> Option<&[u8]> {
+        if idx == 0 {
+            Some(&self.pixels)
+        } else {
+            self.frames.get(idx - 1).map(|f| f.pixels.as_ref())
+        }
+    }
 }
 
 /// Visible or placed instance of an image anchored to terminal grid line/column.
@@ -429,9 +524,100 @@ impl GraphicsState {
 
     fn free_image(&mut self, image_id: u32) {
         if let Some(removed) = self.images.remove(&image_id) {
-            self.total_pixels_bytes = self.total_pixels_bytes.saturating_sub(removed.pixels.len());
+            self.total_pixels_bytes =
+                self.total_pixels_bytes.saturating_sub(removed.total_bytes());
         }
         self.virtual_placements.retain(|&(id, _), _| id != image_id);
+    }
+
+    /// Whether any stored image currently has a running multi-frame animation.
+    pub fn has_running_animations(&self) -> bool {
+        self.images
+            .values()
+            .any(|img| img.playback == AnimationPlayback::Running && img.frame_count() > 1)
+    }
+
+    /// Advance running animations whose deadline has elapsed. Returns the
+    /// duration until the next frame transition, if any animation is running.
+    pub fn advance_animations(&mut self, now: Instant) -> Option<Duration> {
+        let mut soonest: Option<Duration> = None;
+        for img in self.images.values_mut() {
+            if img.playback != AnimationPlayback::Running || img.frame_count() <= 1 {
+                continue;
+            }
+            let deadline = match img.next_frame_at {
+                Some(t) => t,
+                None => {
+                    let gap = Duration::from_millis(img.frame_gap_ms(img.current_frame_idx) as u64);
+                    let next = now + gap;
+                    img.next_frame_at = Some(next);
+                    soonest = Some(soonest.map_or(gap, |s| s.min(gap)));
+                    continue;
+                },
+            };
+            if now >= deadline {
+                let next_idx = img.current_frame_idx + 1;
+                if next_idx >= img.frame_count() {
+                    match img.loops_remaining {
+                        Some(0) => {
+                            img.playback = AnimationPlayback::Stopped;
+                            img.next_frame_at = None;
+                            continue;
+                        },
+                        Some(n) => {
+                            img.loops_remaining = Some(n - 1);
+                            img.current_frame_idx = 0;
+                        },
+                        None => {
+                            img.current_frame_idx = 0;
+                        },
+                    }
+                } else {
+                    img.current_frame_idx = next_idx;
+                }
+                self.next_image_version = self.next_image_version.wrapping_add(1);
+                img.version = self.next_image_version;
+                let gap = Duration::from_millis(img.frame_gap_ms(img.current_frame_idx) as u64);
+                img.next_frame_at = Some(now + gap);
+                soonest = Some(soonest.map_or(gap, |s| s.min(gap)));
+            } else {
+                let wait = deadline.saturating_duration_since(now);
+                soonest = Some(soonest.map_or(wait, |s| s.min(wait)));
+            }
+        }
+        soonest
+    }
+
+    fn evict_unreferenced_if_needed(&mut self, pinned_id: u32) {
+        let memory_limit = self.memory_limit();
+        if self.total_pixels_bytes <= memory_limit {
+            return;
+        }
+        let bytes_before_evict = self.total_pixels_bytes;
+        let mut unpinned: Vec<(u32, bool, u64)> = self
+            .images
+            .iter()
+            .filter(|&(&id, _)| {
+                id != pinned_id
+                    && !self.placements.iter().any(|p| p.image_id == id)
+                    && !self.virtual_placements.keys().any(|&(vid, _)| vid == id)
+            })
+            .map(|(&id, img)| (id, img.transient, img.version))
+            .collect();
+        // Evict transient unreferenced images first, then oldest by version.
+        unpinned.sort_by_key(|&(_, transient, version)| (!transient, version));
+        for (unpinned_id, _, _) in unpinned {
+            if self.total_pixels_bytes <= memory_limit {
+                break;
+            }
+            if let Some(removed) = self.images.remove(&unpinned_id) {
+                self.total_pixels_bytes =
+                    self.total_pixels_bytes.saturating_sub(removed.total_bytes());
+            }
+        }
+        if bytes_before_evict.saturating_sub(self.total_pixels_bytes) >= 1024 * 1024 {
+            trim_heap();
+        }
     }
 
     fn free_image_if_unused(&mut self, image_id: u32) {
@@ -701,7 +887,41 @@ impl GraphicsState {
                                 }
                             }
                         },
-                        'f' | 'F' => {},
+                        'f' | 'F' => {
+                            let frame_num = full_cmd.lines as u32;
+                            if full_cmd.id > 0 && frame_num > 0 {
+                                if let Some(img) = self.images.get_mut(&full_cmd.id) {
+                                    let old_bytes = img.total_bytes();
+                                    let mut changed = false;
+                                    if frame_num == 1 && !img.frames.is_empty() {
+                                        let promoted = img.frames.remove(0);
+                                        img.pixels = promoted.pixels;
+                                        img.root_gap_ms = promoted.gap_ms;
+                                        changed = true;
+                                    } else if frame_num > 1 {
+                                        if let Some(pos) =
+                                            img.frames.iter().position(|f| f.number == frame_num)
+                                        {
+                                            img.frames.remove(pos);
+                                            changed = true;
+                                        }
+                                    }
+                                    if changed {
+                                        let new_bytes = img.total_bytes();
+                                        self.total_pixels_bytes = self
+                                            .total_pixels_bytes
+                                            .saturating_sub(old_bytes)
+                                            .saturating_add(new_bytes);
+                                        if img.current_frame_idx >= img.frame_count() {
+                                            img.current_frame_idx = 0;
+                                        }
+                                        self.next_image_version =
+                                            self.next_image_version.wrapping_add(1);
+                                        img.version = self.next_image_version;
+                                    }
+                                }
+                            }
+                        },
                         _ => {},
                     }
                 } else if full_cmd.id > 0 {
@@ -779,6 +999,235 @@ impl GraphicsState {
                 let decoded = decode_command_payload(&full_cmd);
                 self.apply_decoded_command(full_cmd, decoded, cursor, cell_width, cell_height)
             },
+            Action::Frame => {
+                let id = full_cmd.id;
+                let Some((img_w, img_h, base_frame)) = self.images.get(&id).map(|img| {
+                    let base = if full_cmd.columns > 0 {
+                        img.frame_index_by_number(u32::from(full_cmd.columns))
+                            .and_then(|idx| img.frame_pixels(idx))
+                            .map(<[u8]>::to_vec)
+                    } else {
+                        let bg = full_cmd.bg_color.to_be_bytes();
+                        let mut px = bg;
+                        premultiply_alpha(&mut px);
+                        let count = (img.width as usize).saturating_mul(img.height as usize);
+                        let mut buf = Vec::with_capacity(count.saturating_mul(4));
+                        for _ in 0..count {
+                            buf.extend_from_slice(&px);
+                        }
+                        Some(buf)
+                    };
+                    (img.width, img.height, base)
+                }) else {
+                    let reply = (full_cmd.quiet < 2)
+                        .then(|| format_response(id, full_cmd.image_number, "ENOENT"));
+                    return (reply, None);
+                };
+
+                let Some(mut canvas) = base_frame else {
+                    let reply = (full_cmd.quiet < 2)
+                        .then(|| format_response(id, full_cmd.image_number, "ENOENT"));
+                    return (reply, None);
+                };
+
+                if !full_cmd.payload.is_empty() {
+                    let DecodedImage { width: fw, height: fh, pixels: src } =
+                        match decode_command_payload(&full_cmd) {
+                            Ok(img) => img,
+                            Err(e) => {
+                                let reply = (full_cmd.quiet < 2).then(|| {
+                                    format_response(
+                                        id,
+                                        full_cmd.image_number,
+                                        &format!("EINVAL: {e}"),
+                                    )
+                                });
+                                return (reply, None);
+                            },
+                        };
+                    let overwrite = full_cmd.cell_x_offset == 1;
+                    blit_premultiplied(
+                        &mut canvas,
+                        img_w as usize,
+                        img_h as usize,
+                        &src,
+                        fw as usize,
+                        fh as usize,
+                        full_cmd.x_offset as usize,
+                        full_cmd.y_offset as usize,
+                        0,
+                        0,
+                        fw as usize,
+                        fh as usize,
+                        overwrite,
+                    );
+                }
+
+                let target_num = u32::from(full_cmd.lines);
+                let assigned_num = {
+                    let Some(img) = self.images.get_mut(&id) else {
+                        return (None, None);
+                    };
+                    let old_bytes = img.total_bytes();
+                    let assigned = if target_num == 1 {
+                        img.pixels = Arc::from(canvas);
+                        if full_cmd.z_index != 0 {
+                            img.root_gap_ms = full_cmd.z_index;
+                        }
+                        1
+                    } else if target_num > 1 {
+                        if let Some(existing) =
+                            img.frames.iter_mut().find(|f| f.number == target_num)
+                        {
+                            existing.pixels = Arc::from(canvas);
+                            if full_cmd.z_index != 0 {
+                                existing.gap_ms = full_cmd.z_index;
+                            }
+                        } else {
+                            img.frames.push(AnimationFrame {
+                                number: target_num,
+                                pixels: Arc::from(canvas),
+                                gap_ms: full_cmd.z_index,
+                            });
+                            img.next_frame_number = img.next_frame_number.max(target_num + 1);
+                        }
+                        target_num
+                    } else {
+                        let num = img.next_frame_number.max(2);
+                        img.next_frame_number = num + 1;
+                        img.frames.push(AnimationFrame {
+                            number: num,
+                            pixels: Arc::from(canvas),
+                            gap_ms: full_cmd.z_index,
+                        });
+                        num
+                    };
+                    let new_bytes = img.total_bytes();
+                    self.total_pixels_bytes = self
+                        .total_pixels_bytes
+                        .saturating_sub(old_bytes)
+                        .saturating_add(new_bytes);
+                    self.next_image_version = self.next_image_version.wrapping_add(1);
+                    img.version = self.next_image_version;
+                    assigned
+                };
+                self.evict_unreferenced_if_needed(id);
+
+                let reply = (full_cmd.quiet == 0).then(|| {
+                    if full_cmd.image_number > 0 {
+                        format!(
+                            "\x1b_Gi={id},I={},r={assigned_num};OK\x1b\\",
+                            full_cmd.image_number
+                        )
+                    } else {
+                        format!("\x1b_Gi={id},r={assigned_num};OK\x1b\\")
+                    }
+                });
+                (reply, None)
+            },
+            Action::Animate => {
+                let id = full_cmd.id;
+                let Some(img) = self.images.get_mut(&id) else {
+                    let reply = (full_cmd.quiet < 2)
+                        .then(|| format_response(id, full_cmd.image_number, "ENOENT"));
+                    return (reply, None);
+                };
+
+                if full_cmd.lines > 0 && full_cmd.z_index != 0 {
+                    if let Some(idx) = img.frame_index_by_number(u32::from(full_cmd.lines)) {
+                        if idx == 0 {
+                            img.root_gap_ms = full_cmd.z_index;
+                        } else if let Some(frame) = img.frames.get_mut(idx - 1) {
+                            frame.gap_ms = full_cmd.z_index;
+                        }
+                    }
+                }
+                if full_cmd.columns > 0 {
+                    if let Some(idx) = img.frame_index_by_number(u32::from(full_cmd.columns)) {
+                        img.current_frame_idx = idx;
+                        self.next_image_version = self.next_image_version.wrapping_add(1);
+                        img.version = self.next_image_version;
+                    }
+                }
+                if full_cmd.height == 1 {
+                    img.loops_remaining = None;
+                } else if full_cmd.height > 1 {
+                    img.loops_remaining = Some(full_cmd.height - 1);
+                }
+                match full_cmd.width {
+                    1 => {
+                        img.playback = AnimationPlayback::Stopped;
+                        img.next_frame_at = None;
+                    },
+                    2 => {
+                        img.playback = AnimationPlayback::Loading;
+                        img.next_frame_at = None;
+                    },
+                    3 => {
+                        img.playback = AnimationPlayback::Running;
+                        if img.frame_count() > 1 {
+                            let gap = img.frame_gap_ms(img.current_frame_idx) as u64;
+                            img.next_frame_at = Some(Instant::now() + Duration::from_millis(gap));
+                        }
+                    },
+                    _ => {},
+                }
+                let reply = (full_cmd.quiet == 0)
+                    .then(|| format_response(id, full_cmd.image_number, "OK"));
+                (reply, None)
+            },
+            Action::Compose => {
+                let id = full_cmd.id;
+                let Some(img) = self.images.get_mut(&id) else {
+                    let reply = (full_cmd.quiet < 2)
+                        .then(|| format_response(id, full_cmd.image_number, "ENOENT"));
+                    return (reply, None);
+                };
+                let (Some(src_idx), Some(dst_idx)) = (
+                    img.frame_index_by_number(u32::from(full_cmd.lines)),
+                    img.frame_index_by_number(u32::from(full_cmd.columns)),
+                ) else {
+                    let reply = (full_cmd.quiet < 2)
+                        .then(|| format_response(id, full_cmd.image_number, "ENOENT"));
+                    return (reply, None);
+                };
+                let Some(src_pixels) = img.frame_pixels(src_idx).map(<[u8]>::to_vec) else {
+                    return (None, None);
+                };
+                let mut dst_pixels = match img.frame_pixels(dst_idx) {
+                    Some(p) => p.to_vec(),
+                    None => return (None, None),
+                };
+                let w = if full_cmd.src_width > 0 { full_cmd.src_width } else { img.width };
+                let h = if full_cmd.src_height > 0 { full_cmd.src_height } else { img.height };
+                blit_premultiplied(
+                    &mut dst_pixels,
+                    img.width as usize,
+                    img.height as usize,
+                    &src_pixels,
+                    img.width as usize,
+                    img.height as usize,
+                    full_cmd.x_offset as usize,
+                    full_cmd.y_offset as usize,
+                    full_cmd.cell_x_offset as usize,
+                    full_cmd.cell_y_offset as usize,
+                    w as usize,
+                    h as usize,
+                    full_cmd.cursor_movement,
+                );
+                if dst_idx == 0 {
+                    img.pixels = Arc::from(dst_pixels);
+                } else if let Some(frame) = img.frames.get_mut(dst_idx - 1) {
+                    frame.pixels = Arc::from(dst_pixels);
+                }
+                if img.current_frame_idx == dst_idx {
+                    self.next_image_version = self.next_image_version.wrapping_add(1);
+                    img.version = self.next_image_version;
+                }
+                let reply = (full_cmd.quiet == 0)
+                    .then(|| format_response(id, full_cmd.image_number, "OK"));
+                (reply, None)
+            },
         }
     }
 
@@ -823,41 +1272,22 @@ impl GraphicsState {
                 height,
                 pixels: Arc::from(pixels),
                 version: self.next_image_version,
+                transient: full_cmd.transient,
+                root_gap_ms: 0,
+                frames: Vec::new(),
+                next_frame_number: 2,
+                playback: AnimationPlayback::Stopped,
+                current_frame_idx: 0,
+                loops_remaining: None,
+                next_frame_at: None,
             },
         ) {
             self.total_pixels_bytes =
-                self.total_pixels_bytes.saturating_sub(old.pixels.len());
+                self.total_pixels_bytes.saturating_sub(old.total_bytes());
         }
         self.total_pixels_bytes += pixel_len;
 
-        // Evict older unreferenced images first if the memory budget is exceeded.
-        let memory_limit = self.memory_limit();
-        if self.total_pixels_bytes > memory_limit {
-            let bytes_before_evict = self.total_pixels_bytes;
-            let mut unpinned: Vec<(u32, u64)> = self
-                .images
-                .iter()
-                .filter(|&(&id, _)| {
-                    id != image_id
-                        && !self.placements.iter().any(|p| p.image_id == id)
-                        && !self.virtual_placements.keys().any(|&(vid, _)| vid == id)
-                })
-                .map(|(&id, img)| (id, img.version))
-                .collect();
-            unpinned.sort_by_key(|&(_, version)| version);
-            for (unpinned_id, _) in unpinned {
-                if self.total_pixels_bytes <= memory_limit {
-                    break;
-                }
-                if let Some(removed) = self.images.remove(&unpinned_id) {
-                    self.total_pixels_bytes =
-                        self.total_pixels_bytes.saturating_sub(removed.pixels.len());
-                }
-            }
-            if bytes_before_evict.saturating_sub(self.total_pixels_bytes) >= 1024 * 1024 {
-                trim_heap();
-            }
-        }
+        self.evict_unreferenced_if_needed(image_id);
 
         let cursor_advance = if action == Action::TransmitAndDisplay {
             let src_w = if full_cmd.src_width > 0 {
@@ -961,7 +1391,7 @@ fn feature_query_response(cmd: &GraphicsCommand) -> String {
     let Some(target) = cmd.query_action else {
         return format!("\x1b_G{};OK\x1b\\", parts.join(","));
     };
-    let action_supported = matches!(target, 't' | 'T' | 'p' | 'd' | 'q');
+    let action_supported = matches!(target, 't' | 'T' | 'p' | 'd' | 'q' | 'f' | 'a' | 'c');
     if !action_supported {
         return format!("\x1b_G{};OK\x1b\\", parts.join(","));
     }
@@ -973,9 +1403,9 @@ fn feature_query_response(cmd: &GraphicsCommand) -> String {
         }
         let supported = match key.as_str() {
             "t" => matches!(val.as_str(), "d" | "f" | "t" | "s"),
-            "f" => matches!(val.as_str(), "24" | "32" | "100"),
+            "f" => matches!(val.as_str(), "8" | "16" | "24" | "32" | "100"),
             "o" => val == "z",
-            "U" | "C" => val == "1",
+            "U" | "C" | "N" => val == "1",
             "d" => matches!(
                 val.as_str(),
                 "a" | "A"
@@ -997,6 +1427,8 @@ fn feature_query_response(cmd: &GraphicsCommand) -> String {
                     | "Z"
                     | "r"
                     | "R"
+                    | "f"
+                    | "F"
             ),
             "p" | "s" | "v" | "w" | "h" | "x" | "y" | "X" | "Y" | "c" | "r" | "z" | "S" | "O"
             | "m" | "q" => true,
@@ -1168,6 +1600,32 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
             let rgba = expand_rgb_in_place(raw_bytes, rgba_len / 4);
             Ok((w, h, rgba))
         },
+        Format::Indexed => {
+            let w = cmd.width;
+            let h = cmd.height;
+            if w == 0 || h == 0 {
+                return Err("Missing width or height for indexed image");
+            }
+            let rgba_len = rgba_buffer_len(w, h)?;
+            let pixels = rgba_len / 4;
+            if raw_bytes.len() < pixels {
+                return Err("Indexed payload truncated");
+            }
+            Ok((w, h, expand_indexed_to_rgba(&raw_bytes[..pixels], false)))
+        },
+        Format::IndexedAlpha => {
+            let w = cmd.width;
+            let h = cmd.height;
+            if w == 0 || h == 0 {
+                return Err("Missing width or height for indexed-alpha image");
+            }
+            let rgba_len = rgba_buffer_len(w, h)?;
+            let expected_len = rgba_len / 2;
+            if raw_bytes.len() < expected_len {
+                return Err("Indexed-alpha payload truncated");
+            }
+            Ok((w, h, expand_indexed_to_rgba(&raw_bytes[..expected_len], true)))
+        },
     }
 }
 
@@ -1279,6 +1737,114 @@ fn rgba_buffer_len(width: u32, height: u32) -> Result<usize, &'static str> {
         return Err("Image dimensions exceed maximum size");
     }
     Ok(len)
+}
+
+/// Map a Kitty 0.50 `f=8` / `f=16` palette index to RGB using the standard
+/// xterm 256-color table (with sensible defaults for special indices 248..=255).
+fn palette_rgb(index: u8) -> [u8; 3] {
+    const ANSI16: [[u8; 3]; 16] = [
+        [0, 0, 0],
+        [205, 0, 0],
+        [0, 205, 0],
+        [205, 205, 0],
+        [0, 0, 238],
+        [205, 0, 205],
+        [0, 205, 205],
+        [229, 229, 229],
+        [127, 127, 127],
+        [255, 0, 0],
+        [0, 255, 0],
+        [255, 255, 0],
+        [92, 92, 255],
+        [255, 0, 255],
+        [0, 255, 255],
+        [255, 255, 255],
+    ];
+    match index {
+        0..=15 => ANSI16[index as usize],
+        16..=231 => {
+            const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+            let idx = index - 16;
+            let r = idx / 36;
+            let g = (idx % 36) / 6;
+            let b = idx % 6;
+            [CUBE[r as usize], CUBE[g as usize], CUBE[b as usize]]
+        },
+        232..=247 => {
+            let v = 8 + 10 * (index - 232);
+            [v, v, v]
+        },
+        // Special Kitty palette indices 248..=255 (fallback neutral values).
+        248 => [0, 0, 0],       // default bg
+        249 => [229, 229, 229], // default fg
+        250 => [68, 71, 90],    // selection bg
+        251 => [255, 255, 255], // selection fg
+        252 => [255, 255, 255], // cursor
+        253 => [0, 0, 0],       // cursor text
+        254 => [92, 92, 255],   // URL highlight
+        255 => [255, 255, 255], // reserved
+    }
+}
+
+fn expand_indexed_to_rgba(data: &[u8], has_alpha: bool) -> Vec<u8> {
+    if has_alpha {
+        let mut out = Vec::with_capacity(data.len() * 2);
+        for px in data.chunks_exact(2) {
+            let [r, g, b] = palette_rgb(px[0]);
+            out.extend_from_slice(&[r, g, b, px[1]]);
+        }
+        out
+    } else {
+        let mut out = Vec::with_capacity(data.len() * 4);
+        for &idx in data {
+            let [r, g, b] = palette_rgb(idx);
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+        out
+    }
+}
+
+/// Blit a premultiplied-alpha RGBA rectangle onto `dst`, clipped to bounds.
+#[allow(clippy::too_many_arguments)]
+fn blit_premultiplied(
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_x: usize,
+    dst_y: usize,
+    src_x: usize,
+    src_y: usize,
+    copy_w: usize,
+    copy_h: usize,
+    overwrite: bool,
+) {
+    if dst_x >= dst_w || dst_y >= dst_h || src_x >= src_w || src_y >= src_h {
+        return;
+    }
+    let w = copy_w.min(dst_w - dst_x).min(src_w - src_x);
+    let h = copy_h.min(dst_h - dst_y).min(src_h - src_y);
+    for row in 0..h {
+        for col in 0..w {
+            let si = ((src_y + row) * src_w + (src_x + col)) * 4;
+            let di = ((dst_y + row) * dst_w + (dst_x + col)) * 4;
+            if overwrite {
+                dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+            } else {
+                let sa = u16::from(src[si + 3]);
+                let inv_a = 255 - sa;
+                dst[di] = src[si].saturating_add(((u16::from(dst[di]) * inv_a + 127) / 255) as u8);
+                dst[di + 1] =
+                    src[si + 1].saturating_add(((u16::from(dst[di + 1]) * inv_a + 127) / 255) as u8);
+                dst[di + 2] =
+                    src[si + 2].saturating_add(((u16::from(dst[di + 2]) * inv_a + 127) / 255) as u8);
+                dst[di + 3] =
+                    src[si + 3].saturating_add(((u16::from(dst[di + 3]) * inv_a + 127) / 255) as u8);
+            }
+        }
+    }
 }
 
 /// Premultiply straight-alpha RGBA pixels in place so bilinear filtering
@@ -2050,14 +2616,93 @@ mod tests {
         let rep = rep.unwrap();
         assert_eq!(rep, "\x1b_Gi=12,e=T,U=1,o=z,f=100,t=s;OK\x1b\\");
 
-        // Unsupported action omits e=.
-        let unsup = GraphicsCommand::parse(b"a=q,i=13,e=f,U=1").unwrap();
+        // Action e=f (animation frame transfer) is now supported.
+        let feat_f = GraphicsCommand::parse(b"a=q,i=13,e=f,U=1").unwrap();
+        let (rep, _) = state.process_command(feat_f, Point::default(), 10.0, 20.0);
+        assert_eq!(rep.as_deref(), Some("\x1b_Gi=13,e=f,U=1;OK\x1b\\"));
+
+        // Unknown action omits e=.
+        let unsup = GraphicsCommand::parse(b"a=q,i=14,e=Z,U=1").unwrap();
         let (rep, _) = state.process_command(unsup, Point::default(), 10.0, 20.0);
-        assert_eq!(rep.as_deref(), Some("\x1b_Gi=13;OK\x1b\\"));
+        assert_eq!(rep.as_deref(), Some("\x1b_Gi=14;OK\x1b\\"));
 
         // Image number I= is echoed alongside assigned i= id.
         let num_cmd = GraphicsCommand::parse(b"a=t,I=42,f=32,s=1,v=1,q=0;/wAA/w==").unwrap();
         let (rep, _) = state.process_command(num_cmd, Point::default(), 10.0, 20.0);
         assert_eq!(rep.as_deref(), Some("\x1b_Gi=1,I=42;OK\x1b\\"));
+    }
+
+    #[test]
+    fn test_indexed_formats_and_transient_eviction() {
+        let mut state = GraphicsState::new();
+        // f=8: 2 pixels: ANSI index 9 (bright red) and index 10 (bright green).
+        let p8 = Base64.encode([9u8, 10]);
+        let cmd8 = GraphicsCommand::parse(format!("a=t,i=1,f=8,s=2,v=1,q=2;{p8}").as_bytes()).unwrap();
+        state.process_command(cmd8, Point::default(), 10.0, 20.0);
+        assert_eq!(
+            state.images().get(&1).unwrap().pixels.as_ref(),
+            &[255, 0, 0, 255, 0, 255, 0, 255]
+        );
+
+        // f=16: 1 pixel: index 12 (bright blue) with alpha 128 (premultiplied).
+        let p16 = Base64.encode([12u8, 128]);
+        let cmd16 =
+            GraphicsCommand::parse(format!("a=t,i=2,f=16,s=1,v=1,q=2;{p16}").as_bytes()).unwrap();
+        state.process_command(cmd16, Point::default(), 10.0, 20.0);
+        let px = state.images().get(&2).unwrap().pixels.as_ref();
+        assert_eq!(px[3], 128);
+        assert!(px[2] > px[0]);
+
+        // N=1 transient image is evicted before older persistent unreferenced image.
+        let mut ev = GraphicsState::new();
+        ev.set_memory_limit(8);
+        let persist = GraphicsCommand::parse(b"a=t,i=1,f=32,s=1,v=1,q=2;/wAA/w==").unwrap();
+        let temp = GraphicsCommand::parse(b"a=t,i=2,f=32,s=1,v=1,N=1,q=2;AAAAAA==").unwrap();
+        let newer = GraphicsCommand::parse(b"a=t,i=3,f=32,s=1,v=1,q=2;AAAAAA==").unwrap();
+        ev.process_command(persist, Point::default(), 10.0, 20.0);
+        ev.process_command(temp, Point::default(), 10.0, 20.0);
+        ev.process_command(newer, Point::default(), 10.0, 20.0);
+        assert!(ev.images().contains_key(&1));
+        assert!(!ev.images().contains_key(&2), "transient image must evict first");
+        assert!(ev.images().contains_key(&3));
+    }
+
+    #[test]
+    fn test_animation_frames_compose_advance_and_delete() {
+        let mut state = GraphicsState::new();
+        // Frame 1: 1x1 red.
+        let f1 = GraphicsCommand::parse(b"a=t,i=1,f=32,s=1,v=1,q=2;/wAA/w==").unwrap();
+        state.process_command(f1, Point::default(), 10.0, 20.0);
+
+        // Frame 2: 1x1 green with 50ms gap.
+        let green = Base64.encode([0u8, 255, 0, 255]);
+        let f2 = GraphicsCommand::parse(
+            format!("a=f,i=1,f=32,s=1,v=1,z=50,X=1,q=0;{green}").as_bytes(),
+        )
+        .unwrap();
+        let (rep, _) = state.process_command(f2, Point::default(), 10.0, 20.0);
+        assert_eq!(rep.as_deref(), Some("\x1b_Gi=1,r=2;OK\x1b\\"));
+        assert_eq!(state.images().get(&1).unwrap().frame_count(), 2);
+
+        // Compose frame 2 over frame 1 (overwrite C=1).
+        let comp = GraphicsCommand::parse(b"a=c,i=1,r=2,c=1,w=1,h=1,C=1,q=2").unwrap();
+        state.process_command(comp, Point::default(), 10.0, 20.0);
+        assert_eq!(state.images().get(&1).unwrap().pixels.as_ref(), &[0, 255, 0, 255]);
+
+        // Start animation looping infinitely and advance past deadline.
+        let start = GraphicsCommand::parse(b"a=a,i=1,s=3,v=1,q=2").unwrap();
+        state.process_command(start, Point::default(), 10.0, 20.0);
+        assert!(state.has_running_animations());
+        let future = Instant::now() + Duration::from_secs(1);
+        let wait = state.advance_animations(future);
+        assert!(wait.is_some());
+        assert_eq!(state.images().get(&1).unwrap().current_frame_idx, 1);
+
+        // Delete frame 2.
+        let del = GraphicsCommand::parse(b"a=d,d=f,i=1,r=2,q=2").unwrap();
+        state.process_command(del, Point::default(), 10.0, 20.0);
+        assert_eq!(state.images().get(&1).unwrap().frame_count(), 1);
+        assert_eq!(state.images().get(&1).unwrap().current_frame_idx, 0);
+        assert!(!state.has_running_animations());
     }
 }

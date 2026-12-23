@@ -720,7 +720,7 @@ impl ImageRenderer {
                                     img.height as i32,
                                     gl::RGBA,
                                     gl::UNSIGNED_BYTE,
-                                    img.pixels.as_ptr().cast(),
+                                    img.active_pixels().as_ptr().cast(),
                                 );
                             } else {
                                 gl::TexImage2D(
@@ -732,7 +732,7 @@ impl ImageRenderer {
                                     0,
                                     gl::RGBA,
                                     gl::UNSIGNED_BYTE,
-                                    img.pixels.as_ptr().cast(),
+                                    img.active_pixels().as_ptr().cast(),
                                 );
                                 entry.width = img.width;
                                 entry.height = img.height;
@@ -774,7 +774,7 @@ impl ImageRenderer {
                             0,
                             gl::RGBA,
                             gl::UNSIGNED_BYTE,
-                            img.pixels.as_ptr().cast(),
+                            img.active_pixels().as_ptr().cast(),
                         );
                         gl::BindTexture(gl::TEXTURE_2D, 0);
                         self.textures.insert(

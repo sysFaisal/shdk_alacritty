@@ -438,6 +438,19 @@ impl<T> Term<T> {
     }
 
     #[inline]
+    pub fn advance_graphics_animations(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        if !self.graphics.has_running_animations() {
+            return None;
+        }
+        let next = Arc::make_mut(&mut self.graphics).advance_animations(now);
+        self.mark_fully_damaged();
+        next
+    }
+
+    #[inline]
     pub(crate) fn graphics_context(&self) -> (Point, f32, f32, u64) {
         (self.grid.cursor.point, self.cell_width, self.cell_height, self.graphics.generation())
     }

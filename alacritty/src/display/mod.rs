@@ -825,6 +825,8 @@ impl Display {
         }
         terminal.reset_damage();
 
+        let in_alt_screen = terminal.mode().contains(TermMode::ALT_SCREEN);
+        let next_graphics_frame = terminal.advance_graphics_animations(Instant::now());
         let graphics = terminal.graphics.clone();
 
         // Kitty z-order: placements with z < 0 must be visible above cell backgrounds
@@ -1032,7 +1034,14 @@ impl Display {
         );
         self.placeholder_tiles = placeholder_tiles;
 
-        if config.cursor.trail.enabled {
+        if let Some(wait) = next_graphics_frame {
+            let timer_id = TimerId::new(Topic::GraphicsAnimation, self.window.id());
+            scheduler.schedule(Event::new(EventType::Frame, self.window.id()), wait, false, timer_id);
+        }
+
+        let trail_allowed = config.cursor.trail.enabled
+            && !(config.cursor.trail.disable_in_alt_screen && in_alt_screen);
+        if trail_allowed {
             let trail = self.cursor_trail.update(
                 cursor,
                 &size_info,
@@ -1041,7 +1050,13 @@ impl Display {
                 config.cursor.trail.decay.fast,
                 config.cursor.trail.decay.slow,
                 config.cursor.trail.threshold(),
-            );
+            ).map(|mut trail| {
+                if let Some(color) = config.cursor.trail.color {
+                    trail.color = color;
+                }
+                trail.opacity = config.cursor.trail.opacity.as_f32();
+                trail
+            });
 
             let current_damage = trail.as_ref().map(|trail| {
                 let min_x =
@@ -1088,9 +1103,17 @@ impl Display {
         if self.cursor_trail.is_animating() {
             let timer_id = TimerId::new(Topic::CursorTrail, self.window.id());
             if !scheduler.scheduled(timer_id) {
+                let interval = self
+                    .window
+                    .current_monitor()
+                    .and_then(|monitor| monitor.refresh_rate_millihertz())
+                    .filter(|&mhz| mhz > 0)
+                    .map_or(Duration::from_millis(8), |mhz| {
+                        Duration::from_secs_f64((1000.0 / f64::from(mhz)).clamp(0.004, 0.033))
+                    });
                 scheduler.schedule(
                     Event::new(EventType::Frame, self.window.id()),
-                    Duration::from_millis(8),
+                    interval,
                     false,
                     timer_id,
                 );

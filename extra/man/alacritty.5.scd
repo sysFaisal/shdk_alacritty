@@ -599,7 +599,7 @@ This section documents the *[cursor]* table of the configuration file.
 
 	Default: _0.15_
 
-*trail* = { *<enabled>*, *<decay>*, *<start_threshold>* }
+*trail* = { *<enabled>*, *<disable_in_alt_screen>*, *<color>*, *<opacity>*, *<decay>*, *<start_threshold>* }
 
 	GPU-accelerated cursor movement trail configuration.
 
@@ -608,6 +608,25 @@ This section documents the *[cursor]* table of the configuration file.
 		Enable the GPU cursor trail animation.
 
 		Default: _false_
+
+	*disable_in_alt_screen* = _true_ | _false_
+
+		Disable the cursor trail while inside the alternate screen.
+
+		Default: _false_
+
+	*color* = _"<string>"_ | _"None"_
+
+		Optional color override for the cursor trail. When _"None"_, the active
+		cursor color is used.
+
+		Default: _"None"_
+
+	*opacity* = _<float>_
+
+		Opacity of the cursor trail from _0.0_ to _1.0_.
+
+		Default: _1.0_
 
 	*decay* = { fast = _<integer>_, slow = _<integer>_ }
 
