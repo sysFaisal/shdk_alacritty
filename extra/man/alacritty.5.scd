@@ -599,6 +599,40 @@ This section documents the *[cursor]* table of the configuration file.
 
 	Default: _0.15_
 
+*trail* = { *<enabled>*, *<decay>*, *<start_threshold>* }
+
+	GPU-accelerated cursor movement trail configuration.
+
+	*enabled* = _true_ | _false_
+
+		Enable the GPU cursor trail animation.
+
+		Default: _false_
+
+	*decay* = { fast = _<integer>_, slow = _<integer>_ }
+
+		Fastest and slowest corner decay rates in milliseconds.
+
+		Default: { fast = _100_, slow = _400_ }
+
+	*start_threshold* = { horizontal = _<integer>_, vertical = _<integer>_ }
+
+		Minimum cursor jump distance in cells required to start a trail.
+
+		Default: { horizontal = _2_, vertical = _2_ }
+
+# GRAPHICS
+
+This section documents the *[graphics]* table of the configuration file.
+
+*memory_limit* = _<integer>_
+
+	Soft cap for stored decoded Kitty graphics image data in MiB. Valid
+	values are between _1_ and _4096_. Oldest unreferenced images are evicted
+	when the cap is exceeded; currently referenced images are retained.
+
+	Default: _64_
+
 # TERMINAL
 
 This section documents the *[terminal]* table of the configuration file.

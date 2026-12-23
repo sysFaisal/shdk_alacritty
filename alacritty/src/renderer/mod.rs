@@ -201,13 +201,12 @@ impl Renderer {
         }
     }
 
-    pub fn draw_images(
+    pub fn prepare_images(
         &mut self,
         size_info: &SizeInfo,
         graphics: &GraphicsState,
         display_offset: usize,
         tiles: &[PlaceholderTile],
-        z_pass: ImageZPass,
     ) {
         if graphics.placements().is_empty()
             && tiles.is_empty()
@@ -217,14 +216,44 @@ impl Renderer {
             return;
         }
 
+        self.image_renderer.prepare(size_info, graphics, display_offset, tiles);
+
+        match &mut self.text_renderer {
+            TextRendererProvider::Gles2(renderer) => renderer.reset_active_tex(),
+            TextRendererProvider::Glsl3(renderer) => renderer.reset_active_tex(),
+        }
+    }
+
+    pub fn draw_images(
+        &mut self,
+        size_info: &SizeInfo,
+        graphics: &GraphicsState,
+        display_offset: usize,
+        tiles: &[PlaceholderTile],
+        z_pass: ImageZPass,
+    ) {
+        if self.image_renderer.textures.is_empty() {
+            return;
+        }
+
+        let clip_x = size_info.padding_x() as i32;
+        let clip_y = size_info.padding_y() as i32;
+        let clip_w = (size_info.width() as i32 - 2 * clip_x).max(0);
+        let clip_h = (size_info.height() as i32 - 2 * clip_y).max(0);
+
         unsafe {
             gl::Viewport(0, 0, size_info.width() as i32, size_info.height() as i32);
+            gl::Enable(gl::SCISSOR_TEST);
+            gl::Scissor(clip_x, clip_y, clip_w, clip_h);
             gl::Enable(gl::BLEND);
-            gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+            gl::BlendFunc(gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
         }
 
         self.image_renderer.draw(size_info, graphics, display_offset, tiles, z_pass);
 
+        unsafe {
+            gl::Disable(gl::SCISSOR_TEST);
+        }
         self.restore_text_blend_mode();
         self.set_viewport(size_info);
 
@@ -552,12 +581,20 @@ fn crop_rect(
 const IMAGE_SHADER_V: &str = include_str!("../../res/image.v.glsl");
 const IMAGE_SHADER_F: &str = include_str!("../../res/image.f.glsl");
 
+#[derive(Debug, Clone, Copy)]
+struct ImageTexture {
+    tex: gl::types::GLuint,
+    version: u64,
+    width: u32,
+    height: u32,
+}
+
 #[derive(Debug)]
 struct ImageRenderer {
     program: ShaderProgram,
     vao: gl::types::GLuint,
     vbo: gl::types::GLuint,
-    textures: HashMap<u32, (gl::types::GLuint, u64)>,
+    textures: HashMap<u32, ImageTexture>,
     // Draw-order batches: a new batch starts whenever the texture changes so
     // quads across textures are drawn in strict z-index order.
     batch_buffers: Vec<(gl::types::GLuint, Vec<f32>)>,
@@ -624,22 +661,21 @@ impl ImageRenderer {
         })
     }
 
-    fn draw(
+    fn prepare(
         &mut self,
         size_info: &SizeInfo,
         graphics: &GraphicsState,
         display_offset: usize,
         tiles: &[PlaceholderTile],
-        z_pass: ImageZPass,
     ) {
         unsafe {
-            // 1. Remove deleted textures
-            self.textures.retain(|id, (tex, _)| {
-                if !graphics.images().contains_key(id) {
-                    gl::DeleteTextures(1, tex);
-                    false
-                } else {
+            // 1. Remove deleted textures.
+            self.textures.retain(|id, entry| {
+                if graphics.images().contains_key(id) {
                     true
+                } else {
+                    gl::DeleteTextures(1, &entry.tex);
+                    false
                 }
             });
 
@@ -655,11 +691,11 @@ impl ImageRenderer {
                 self.needed_images.insert(tile.image_id);
             }
 
-            self.textures.retain(|id, (tex, _)| {
+            self.textures.retain(|id, entry| {
                 if self.needed_images.contains(id) {
                     true
                 } else {
-                    gl::DeleteTextures(1, tex);
+                    gl::DeleteTextures(1, &entry.tex);
                     false
                 }
             });
@@ -671,22 +707,38 @@ impl ImageRenderer {
             for id in &self.needed_images {
                 let Some(img) = graphics.images().get(id) else { continue };
                 match self.textures.get_mut(id) {
-                    Some((tex, version)) => {
-                        if *version != img.version {
-                            gl::BindTexture(gl::TEXTURE_2D, *tex);
-                            gl::TexImage2D(
-                                gl::TEXTURE_2D,
-                                0,
-                                gl::RGBA as i32,
-                                img.width as i32,
-                                img.height as i32,
-                                0,
-                                gl::RGBA,
-                                gl::UNSIGNED_BYTE,
-                                img.pixels.as_ptr().cast(),
-                            );
+                    Some(entry) => {
+                        if entry.version != img.version {
+                            gl::BindTexture(gl::TEXTURE_2D, entry.tex);
+                            if entry.width == img.width && entry.height == img.height {
+                                gl::TexSubImage2D(
+                                    gl::TEXTURE_2D,
+                                    0,
+                                    0,
+                                    0,
+                                    img.width as i32,
+                                    img.height as i32,
+                                    gl::RGBA,
+                                    gl::UNSIGNED_BYTE,
+                                    img.pixels.as_ptr().cast(),
+                                );
+                            } else {
+                                gl::TexImage2D(
+                                    gl::TEXTURE_2D,
+                                    0,
+                                    gl::RGBA as i32,
+                                    img.width as i32,
+                                    img.height as i32,
+                                    0,
+                                    gl::RGBA,
+                                    gl::UNSIGNED_BYTE,
+                                    img.pixels.as_ptr().cast(),
+                                );
+                                entry.width = img.width;
+                                entry.height = img.height;
+                            }
                             gl::BindTexture(gl::TEXTURE_2D, 0);
-                            *version = img.version;
+                            entry.version = img.version;
                         }
                     },
                     None => {
@@ -725,16 +777,35 @@ impl ImageRenderer {
                             img.pixels.as_ptr().cast(),
                         );
                         gl::BindTexture(gl::TEXTURE_2D, 0);
-                        self.textures.insert(*id, (tex, img.version));
+                        self.textures.insert(
+                            *id,
+                            ImageTexture {
+                                tex,
+                                version: img.version,
+                                width: img.width,
+                                height: img.height,
+                            },
+                        );
                     },
                 }
             }
+        }
+    }
 
-            // 3. Clear batch buffers
+    fn draw(
+        &mut self,
+        size_info: &SizeInfo,
+        graphics: &GraphicsState,
+        display_offset: usize,
+        tiles: &[PlaceholderTile],
+        z_pass: ImageZPass,
+    ) {
+        unsafe {
+            // 1. Clear batch buffers.
             self.batch_buffers.clear();
 
-            // 4. Batch direct placements (sorted by z so higher z quads draw
-            // on top even across different textures)
+            // 2. Batch direct placements (sorted by z so higher z quads draw
+            // on top even across different textures).
             self.placement_order.clear();
             self.placement_order.extend(0..graphics.placements().len());
             let placements = graphics.placements();
@@ -752,7 +823,7 @@ impl ImageRenderer {
                     continue;
                 }
 
-                let Some(&(tex, _)) = self.textures.get(&placement.image_id) else { continue };
+                let Some(entry) = self.textures.get(&placement.image_id) else { continue };
                 let Some(img) = graphics.images().get(&placement.image_id) else { continue };
 
                 if !placement_visible(placement, display_offset, size_info.screen_lines()) {
@@ -788,14 +859,14 @@ impl ImageRenderer {
                 let u1 = (src_x + src_w) as f32 / img_w;
                 let v1 = (src_y + src_h) as f32 / img_h;
 
-                let buf = ImageRenderer::batch_buffer_for(&mut self.batch_buffers, tex);
+                let buf = ImageRenderer::batch_buffer_for(&mut self.batch_buffers, entry.tex);
                 append_quad(buf, left_ndc, top_ndc, right_ndc, bottom_ndc, u0, v0, u1, v1);
             }
 
-            // 5. Batch Unicode placeholder tiles (U=1) (only on OverText pass)
+            // 3. Batch Unicode placeholder tiles (U=1) (only on OverText pass).
             if z_pass == ImageZPass::OverText {
                 for tile in tiles {
-                    let Some(&(tex, _)) = self.textures.get(&tile.image_id) else { continue };
+                    let Some(entry) = self.textures.get(&tile.image_id) else { continue };
                     let vp = graphics.virtual_placement(tile.image_id, tile.placement_id);
                     let total_cols = vp.map_or(1, |v| v.columns.max(1));
                     let total_lines = vp.map_or(1, |v| v.lines.max(1));
@@ -817,16 +888,16 @@ impl ImageRenderer {
                     let top_ndc = 1.0 - (y / size_info.height()) * 2.0;
                     let bottom_ndc = 1.0 - ((y + h) / size_info.height()) * 2.0;
 
-                    let buf = ImageRenderer::batch_buffer_for(&mut self.batch_buffers, tex);
+                    let buf = ImageRenderer::batch_buffer_for(&mut self.batch_buffers, entry.tex);
                     append_quad(buf, left_ndc, top_ndc, right_ndc, bottom_ndc, u0, v0, u1, v1);
                 }
             }
 
-            // 6. Execute batched draw: 1 glDrawArrays per unique texture!
+            // 4. Execute batched draw: 1 glDrawArrays per unique texture!
             while gl::GetError() != gl::NO_ERROR {}
             gl::UseProgram(self.program.id());
             gl::Enable(gl::BLEND);
-            gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+            gl::BlendFunc(gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
             gl::BindVertexArray(self.vao);
             gl::BindBuffer(gl::ARRAY_BUFFER, self.vbo);
 
@@ -857,8 +928,8 @@ impl ImageRenderer {
 impl Drop for ImageRenderer {
     fn drop(&mut self) {
         unsafe {
-            for (_, (tex, _)) in &self.textures {
-                gl::DeleteTextures(1, tex);
+            for entry in self.textures.values() {
+                gl::DeleteTextures(1, &entry.tex);
             }
             gl::DeleteBuffers(1, &self.vbo);
             gl::DeleteVertexArrays(1, &self.vao);

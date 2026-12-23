@@ -267,7 +267,7 @@ impl GraphicsState {
         self.memory_limit = limit;
     }
 
-    fn memory_limit(&self) -> usize {
+    pub(crate) fn memory_limit(&self) -> usize {
         if self.memory_limit == 0 {
             MAX_STORED_IMAGE_BYTES
         } else {
@@ -687,7 +687,7 @@ impl GraphicsState {
                 }
             },
             Action::Transmit | Action::TransmitAndDisplay => {
-                let (width, height, pixels) = match decode_payload(&full_cmd) {
+                let (width, height, mut pixels) = match decode_payload(&full_cmd) {
                     Ok(res) => res,
                     Err(e) => {
                         debug!("Kitty graphics decode error: {e}");
@@ -700,6 +700,8 @@ impl GraphicsState {
                         return (reply, None);
                     },
                 };
+
+                premultiply_alpha(&mut pixels);
 
                 let image_id = if full_cmd.id == 0 {
                     self.next_auto_id += 1;
@@ -872,6 +874,16 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
             if is_sensitive_path(&canonical) {
                 return Err(FILE_READ_ERROR);
             }
+            #[cfg(target_family = "unix")]
+            let file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                    .open(&canonical)
+                    .map_err(|_| FILE_READ_ERROR)?
+            };
+            #[cfg(not(target_family = "unix"))]
             let file = std::fs::File::open(&canonical).map_err(|_| FILE_READ_ERROR)?;
             let metadata = file.metadata().map_err(|_| FILE_READ_ERROR)?;
             if !metadata.is_file() {
@@ -1030,6 +1042,27 @@ fn rgba_buffer_len(width: u32, height: u32) -> Result<usize, &'static str> {
         return Err("Image dimensions exceed maximum size");
     }
     Ok(len)
+}
+
+/// Premultiply straight-alpha RGBA pixels in place so bilinear filtering
+/// (`gl::LINEAR`) does not bleed dark RGB values from transparent texels.
+fn premultiply_alpha(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else {
+            let a = u16::from(a);
+            px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
+            px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
+            px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
+        }
+    }
 }
 
 /// Expand tightly packed RGB triplets to RGBA in-place, growing the buffer once.
@@ -1624,5 +1657,46 @@ mod tests {
         let _ = state.process_command(cmd_del_id, Point::default(), 10.0, 20.0);
         assert!(state.images().is_empty());
         assert!(state.virtual_placements().is_empty());
+    }
+
+    #[test]
+    fn test_premultiply_alpha() {
+        let mut pixels = vec![
+            255, 100, 50, 255, // opaque: unchanged
+            200, 150, 100, 0, // fully transparent: RGB zeroed
+            255, 128, 0, 128, // semi-transparent: rounded premultiply
+        ];
+        premultiply_alpha(&mut pixels);
+        assert_eq!(
+            pixels,
+            vec![
+                255, 100, 50, 255,
+                0, 0, 0, 0,
+                128, 64, 0, 128,
+            ]
+        );
+    }
+
+    #[cfg(target_family = "unix")]
+    #[test]
+    fn test_file_medium_rejects_fifo_without_blocking() {
+        use std::ffi::CString;
+
+        let path = std::env::temp_dir().join(format!(
+            "shdk_alacritty_fifo_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let cpath = CString::new(path.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        let payload = Base64.encode(path.to_str().unwrap().as_bytes());
+        let raw_cmd = format!("a=t,t=f,f=100,i=1;{payload}");
+        let cmd = GraphicsCommand::parse(raw_cmd.as_bytes()).unwrap();
+        let res = decode_payload(&cmd);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(res.is_err(), "FIFO file medium must fail immediately without blocking");
     }
 }

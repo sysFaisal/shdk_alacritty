@@ -495,7 +495,11 @@ impl<T> Term<T> {
                 graphics.set_memory_limit(config.graphics_memory_limit);
                 Arc::new(graphics)
             },
-            inactive_graphics: Arc::new(GraphicsState::new()),
+            inactive_graphics: {
+                let mut graphics = GraphicsState::new();
+                graphics.set_memory_limit(config.graphics_memory_limit);
+                Arc::new(graphics)
+            },
             cell_width: 10.0,
             cell_height: 20.0,
             config,
@@ -590,6 +594,12 @@ impl<T> Term<T> {
             self.keyboard_mode_stack = Vec::new();
             self.inactive_keyboard_mode_stack = Vec::new();
             self.mode.remove(TermMode::KITTY_KEYBOARD_PROTOCOL);
+        }
+
+        if self.config.graphics_memory_limit != old_config.graphics_memory_limit {
+            Arc::make_mut(&mut self.graphics).set_memory_limit(self.config.graphics_memory_limit);
+            Arc::make_mut(&mut self.inactive_graphics)
+                .set_memory_limit(self.config.graphics_memory_limit);
         }
 
         // Damage everything on config updates.
@@ -3399,5 +3409,21 @@ mod tests {
         assert_eq!(term.grid[Line(1)][Column(2)].c, ' ');
         assert_eq!(term.grid[Line(1)][Column(3)].c, 'h');
         assert_eq!(term.grid[Line(2)][Column(0)].c, 'i');
+    }
+
+    #[test]
+    fn graphics_memory_limit_applies_to_alt_screen_and_live_reload() {
+        let initial_limit = 16 * 1024 * 1024;
+        let updated_limit = 128 * 1024 * 1024;
+        let size = TermSize::new(10, 5);
+        let config = Config { graphics_memory_limit: initial_limit, ..Config::default() };
+        let mut term = Term::new(config, &size, VoidListener);
+
+        assert_eq!(term.graphics.memory_limit(), initial_limit);
+        assert_eq!(term.inactive_graphics.memory_limit(), initial_limit);
+
+        term.set_options(Config { graphics_memory_limit: updated_limit, ..Config::default() });
+        assert_eq!(term.graphics.memory_limit(), updated_limit);
+        assert_eq!(term.inactive_graphics.memory_limit(), updated_limit);
     }
 }

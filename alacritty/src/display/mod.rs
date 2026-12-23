@@ -977,6 +977,7 @@ impl Display {
             cell.extra = None;
         }
 
+        self.renderer.prepare_images(&size_info, &graphics, display_offset, &placeholder_tiles);
         self.renderer.draw_images(
             &size_info,
             &graphics,

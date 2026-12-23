@@ -68,6 +68,15 @@ This fork implements the Kitty Graphics Protocol, enabling high-resolution image
 - **Unicode Placeholders (`U=1`):** Decoupled grid layout with 310-entry Unicode diacritic row/column mapping.
 - **Automatic Scrolling:** Images track grid scrolling and display offset changes.
 
+### Configuration:
+
+```toml
+[graphics]
+# Soft cap for stored decoded image data in MiB (range: 1..=4096).
+# Oldest unreferenced images are evicted when exceeded; referenced images are retained.
+memory_limit = 64
+```
+
 ---
 
 ## 3. Related Documentation & Architecture References
