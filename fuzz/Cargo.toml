@@ -1,0 +1,27 @@
+[package]
+name = "shdk_alacritty_fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+alacritty_terminal = { path = "../alacritty_terminal" }
+
+[[bin]]
+name = "parse_command"
+path = "fuzz_targets/parse_command.rs"
+doc = false
+
+[[bin]]
+name = "stream_parser"
+path = "fuzz_targets/stream_parser.rs"
+doc = false
+
+[[bin]]
+name = "decode_command"
+path = "fuzz_targets/decode_command.rs"
+doc = false

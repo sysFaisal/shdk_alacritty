@@ -13,6 +13,9 @@ This feature ports Kitty's cursor movement trail animation rendered directly on 
 | Alacritty Option | Kitty Equivalent | Type & Unit in Alacritty | Unit in Kitty | Explanation & Conversion |
 | :--- | :--- | :--- | :--- | :--- |
 | `cursor.trail.enabled` | `cursor_trail` | `bool` (`true`/`false`) | `int` (ms timeout) | Toggle the GPU cursor trail animation on/off. |
+| `cursor.trail.disable_in_alt_screen` | — | `bool` (`true`/`false`) | — | Hide trail inside alt-screen apps (Vim, btop, Yazi). |
+| `cursor.trail.color` | `cursor_trail_color` | `Option<Rgb>` | hex color | Optional color override; defaults to cursor color. |
+| `cursor.trail.opacity` | — | `float` (`0.0..=1.0`) | — | Opacity multiplier for the trail quad. |
 | `cursor.trail.decay.fast` | 1st value in `cursor_trail_decay` | `u32` (**milliseconds / ms**) | **Seconds (float)** | Fastest corner decay rate.<br>• **`100` ms** = `0.1` sec in Kitty<br>• **`150` ms** = `0.15` sec in Kitty |
 | `cursor.trail.decay.slow` | 2nd value in `cursor_trail_decay` | `u32` (**milliseconds / ms**) | **Seconds (float)** | Slowest corner decay rate.<br>• **`400` ms** = `0.4` sec in Kitty<br>• **`550` ms** = `0.55` sec in Kitty |
 | `cursor.trail.start_threshold.horizontal` | X in `cursor_trail_start_threshold` | `u32` (**columns / cells**) | **Cells** | Minimum horizontal distance jump before trail ignites. |
@@ -67,6 +70,23 @@ This fork implements the Kitty Graphics Protocol, enabling high-resolution image
 - **Direct Placement (`U=0`):** Direct image display with sub-rectangle cropping support.
 - **Unicode Placeholders (`U=1`):** Decoupled grid layout with 310-entry Unicode diacritic row/column mapping.
 - **Automatic Scrolling:** Images track grid scrolling and display offset changes.
+
+### Configuration:
+
+```toml
+[graphics]
+# Soft cap for stored decoded image data in MiB (range: 1..=4096).
+# Oldest unreferenced images are evicted when exceeded; referenced images are retained.
+memory_limit = 64
+
+# Texture sampling filter: "linear" (smooth) or "nearest" (sharp pixel art / QR codes).
+filter = "linear"
+```
+
+### Desktop Notifications (`OSC 9` / `OSC 99`)
+- Supports simple `OSC 9;<message>` notifications (ignoring `OSC 9;4;...` progress reports).
+- Supports Kitty `OSC 99;<metadata>;<payload>` notifications (`i=`, `p=title|body`, `d=0|1`, `e=0|1` base64).
+- Dispatched on Linux via `notify-send -a Alacritty -- ...` and sets window urgency when unfocused.
 
 ---
 

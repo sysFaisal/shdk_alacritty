@@ -6,16 +6,21 @@ use alacritty_config_derive::{ConfigDeserialize, SerdeReplace};
 /// Maximum configurable graphics image memory in MiB.
 const MAX_GRAPHICS_MEMORY_MB: u32 = 4096;
 
-/// Struct for kitty graphics related settings.
-#[derive(ConfigDeserialize, Serialize, Copy, Clone, Debug, PartialEq, Eq)]
-pub struct Graphics {
-    memory_limit: GraphicsMemoryLimit,
+/// Texture scaling filter used for Kitty graphics rendering.
+#[derive(SerdeReplace, Deserialize, Serialize, Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GraphicsFilter {
+    #[default]
+    Linear,
+    Nearest,
 }
 
-impl Default for Graphics {
-    fn default() -> Self {
-        Self { memory_limit: Default::default() }
-    }
+/// Struct for kitty graphics related settings.
+#[derive(ConfigDeserialize, Serialize, Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Graphics {
+    memory_limit: GraphicsMemoryLimit,
+    /// Texture sampling filter (`"linear"` or `"nearest"`).
+    pub filter: GraphicsFilter,
 }
 
 impl Graphics {

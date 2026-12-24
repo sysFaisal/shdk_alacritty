@@ -189,7 +189,25 @@ fn corners(edges: [f32; 4]) -> [[f32; 2]; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::corners;
+    use std::num::NonZeroU32;
+    use std::time::{Duration, Instant};
+
+    use alacritty_terminal::index::{Column, Point};
+    use alacritty_terminal::vte::ansi::CursorShape;
+
+    use super::{CursorTrailState, corners};
+    use crate::display::SizeInfo;
+    use crate::display::color::Rgb;
+    use crate::display::content::RenderableCursor;
+
+    fn test_cursor(line: usize, column: usize) -> RenderableCursor {
+        RenderableCursor::new(
+            Point::new(line, Column(column)),
+            CursorShape::Block,
+            Rgb::new(255, 255, 255),
+            NonZeroU32::new(1).unwrap(),
+        )
+    }
 
     #[test]
     fn trail_corner_order_matches_kitty_quad() {
@@ -197,6 +215,45 @@ mod tests {
             corners([-0.5, 0.5, 0.25, -0.25]),
             [[0.5, 0.25], [0.5, -0.25], [-0.5, -0.25], [-0.5, 0.25]],
         );
+    }
+
+    #[test]
+    fn trail_state_threshold_progression_and_reset() {
+        let mut state = CursorTrailState::default();
+        let size = SizeInfo::new(800., 600., 10., 20., 0., 0., false);
+        let t0 = Instant::now();
+
+        // First update initializes state without animating.
+        assert!(state.update(test_cursor(0, 0), &size, 0.15, t0, 100, 400, (2, 2)).is_none());
+        assert!(!state.is_animating());
+
+        // Jump within threshold does not ignite the trail.
+        let t1 = t0 + Duration::from_millis(16);
+        assert!(state.update(test_cursor(0, 2), &size, 0.15, t1, 100, 400, (2, 2)).is_none());
+        assert!(!state.is_animating());
+
+        // Jump beyond threshold starts animating.
+        let t2 = t1 + Duration::from_millis(16);
+        let first = state.update(test_cursor(10, 20), &size, 0.15, t2, 100, 400, (2, 2));
+        assert!(first.is_some());
+        assert!(state.is_animating());
+
+        // Repeated updates converge and stop rendering.
+        let mut now = t2;
+        let mut stopped = false;
+        for _ in 0..200 {
+            now += Duration::from_millis(16);
+            if state.update(test_cursor(10, 20), &size, 0.15, now, 100, 400, (2, 2)).is_none() {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "trail must converge to target");
+        assert!(state.is_animating(), "clearing_frames should keep damage alive briefly");
+
+        // Reset clears all animation state.
+        state.reset();
+        assert!(!state.is_animating());
     }
 }
 

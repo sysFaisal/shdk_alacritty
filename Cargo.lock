@@ -103,6 +103,8 @@ dependencies = [
  "home",
  "libc",
  "log",
+ "memchr",
+ "miniz_oxide",
  "miow",
  "parking_lot",
  "piper",

@@ -14,7 +14,9 @@ use log::{debug, trace};
 use unicode_width::UnicodeWidthChar;
 
 use crate::event::{Event, EventListener};
-use crate::graphics::{GraphicsCommand, GraphicsState};
+use crate::graphics::{
+    DecodedImage, GraphicsCommand, GraphicsPalette, GraphicsState, default_graphics_palette,
+};
 use crate::grid::{Dimensions, Grid, GridIterator, Scroll};
 use crate::index::{self, Boundary, Column, Direction, Line, Point, Side};
 use crate::selection::{Selection, SelectionRange, SelectionType};
@@ -332,6 +334,9 @@ pub struct Term<T> {
     /// Kitty graphics protocol state for the inactive screen buffer.
     inactive_graphics: Arc<GraphicsState>,
 
+    /// Base theme palette from UI config for Kitty graphics `f=8`/`f=16`.
+    theme_palette: Option<Arc<GraphicsPalette>>,
+
     /// Pixel dimensions of a cell for graphics scaling.
     pub cell_width: f32,
     pub cell_height: f32,
@@ -411,41 +416,199 @@ impl<T> Term<T> {
     where
         T: EventListener,
     {
-        if let Some(cmd) = GraphicsCommand::parse(bytes) {
-            let cursor = self.grid.cursor.point;
-            let display_offset = self.grid.display_offset();
-            let screen_lines = self.screen_lines();
-            Arc::make_mut(&mut self.graphics).set_viewport(display_offset, screen_lines);
-            let (reply, advance) = Arc::make_mut(&mut self.graphics).process_command(
-                cmd,
-                cursor,
-                self.cell_width,
-                self.cell_height,
-            );
-            if let Some(reply) = reply {
-                self.event_proxy.send_event(Event::PtyWrite(reply));
-            }
-            if let Some((cols, lines, _)) = advance {
-                // Kitty moves the cursor right by the placement width and down by its height,
-                // scrolling when that would move it past the bottom of the screen.
-                let screen_lines = self.screen_lines();
-                let lines_i32 = i32::try_from(lines).unwrap_or(i32::MAX);
-                let desired_line = cursor.line.0.saturating_add(lines_i32);
-                let bottom = screen_lines as i32 - 1;
-                let overflow = desired_line.saturating_sub(bottom).max(0) as usize;
-                let region_lines = (self.scroll_region.end - self.scroll_region.start).0.max(0) as usize;
-                let scroll_lines = overflow.min(region_lines);
-                if scroll_lines > 0 {
-                    self.scroll_up(scroll_lines);
-                }
-                let target_line = desired_line
-                    .saturating_sub(scroll_lines.min(i32::MAX as usize) as i32)
-                    .min(bottom);
-                let target_col = cursor.column.0.saturating_add(cols);
-                self.goto(target_line, target_col);
-            }
-            self.mark_fully_damaged();
+        if let Some(cmd) = self.assemble_kitty_graphics(bytes) {
+            self.handle_assembled_kitty_graphics(cmd);
         }
+    }
+
+    #[inline]
+    pub(crate) fn assemble_kitty_graphics(&mut self, bytes: &[u8]) -> Option<GraphicsCommand>
+    where
+        T: EventListener,
+    {
+        let cmd = GraphicsCommand::parse(bytes)?;
+        let display_offset = self.grid.display_offset();
+        let screen_lines = self.screen_lines();
+        Arc::make_mut(&mut self.graphics).set_viewport(display_offset, screen_lines);
+        match Arc::make_mut(&mut self.graphics).assemble_chunk(cmd) {
+            Ok(ready) => ready,
+            Err(reply) => {
+                if let Some(reply) = reply {
+                    self.event_proxy.send_event(Event::PtyWrite(reply));
+                }
+                self.mark_fully_damaged();
+                None
+            },
+        }
+    }
+
+    #[inline]
+    pub fn advance_graphics_animations(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        let (needs_advance, soonest) = self.graphics.animation_poll(now);
+        if !needs_advance {
+            return soonest;
+        }
+        let next = Arc::make_mut(&mut self.graphics).advance_animations(now);
+        self.mark_fully_damaged();
+        next
+    }
+
+    #[inline]
+    pub fn set_graphics_palette(&mut self, palette: GraphicsPalette) {
+        let palette = Arc::new(palette);
+        self.theme_palette = Some(Arc::clone(&palette));
+        Arc::make_mut(&mut self.graphics).set_palette(Arc::clone(&palette));
+        Arc::make_mut(&mut self.inactive_graphics).set_palette(palette);
+    }
+
+    /// Resolve the active palette for `f=8`/`f=16` by overlaying dynamic OSC color overrides
+    /// onto the configured terminal theme palette.
+    pub fn graphics_palette(&self) -> Arc<GraphicsPalette> {
+        let has_override = (0..256).any(|idx| self.colors[idx].is_some())
+            || self.colors[NamedColor::Background].is_some()
+            || self.colors[NamedColor::Foreground].is_some()
+            || self.colors[NamedColor::Cursor].is_some();
+        if !has_override {
+            if let Some(theme) = &self.theme_palette {
+                return Arc::clone(theme);
+            }
+        }
+        let mut palette = self
+            .theme_palette
+            .as_deref()
+            .copied()
+            .unwrap_or_else(default_graphics_palette);
+        for (idx, slot) in palette.iter_mut().enumerate() {
+            if let Some(rgb) = self.colors[idx] {
+                *slot = [rgb.r, rgb.g, rgb.b];
+            }
+        }
+        if let Some(bg) = self.colors[NamedColor::Background] {
+            palette[248] = [bg.r, bg.g, bg.b];
+        }
+        if let Some(fg) = self.colors[NamedColor::Foreground] {
+            palette[249] = [fg.r, fg.g, fg.b];
+        }
+        if let Some(cursor) = self.colors[NamedColor::Cursor] {
+            palette[252] = [cursor.r, cursor.g, cursor.b];
+        }
+        Arc::new(palette)
+    }
+
+    #[inline]
+    pub(crate) fn graphics_context(&self) -> (Point, f32, f32, u64, Arc<GraphicsPalette>) {
+        (
+            self.grid.cursor.point,
+            self.cell_width,
+            self.cell_height,
+            self.graphics.generation(),
+            self.graphics_palette(),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn handle_assembled_kitty_graphics(&mut self, cmd: GraphicsCommand)
+    where
+        T: EventListener,
+    {
+        let (cursor, cell_width, cell_height, generation, palette) = self.graphics_context();
+        self.handle_assembled_kitty_graphics_at(
+            cmd,
+            cursor,
+            cell_width,
+            cell_height,
+            generation,
+            palette,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn handle_assembled_kitty_graphics_at(
+        &mut self,
+        cmd: GraphicsCommand,
+        cursor: Point,
+        cell_width: f32,
+        cell_height: f32,
+        generation: u64,
+        palette: Arc<GraphicsPalette>,
+    ) where
+        T: EventListener,
+    {
+        if self.graphics.generation() != generation {
+            return;
+        }
+        let display_offset = self.grid.display_offset();
+        let screen_lines = self.screen_lines();
+        let graphics = Arc::make_mut(&mut self.graphics);
+        graphics.set_viewport(display_offset, screen_lines);
+        graphics.set_palette(palette);
+        let (reply, advance) =
+            graphics.process_assembled_command(cmd, cursor, cell_width, cell_height);
+        self.finish_kitty_graphics(cursor, reply, advance);
+    }
+
+    #[inline]
+    pub(crate) fn apply_decoded_kitty_graphics(
+        &mut self,
+        cmd: GraphicsCommand,
+        decoded: Result<DecodedImage, &'static str>,
+        cursor: Point,
+        cell_width: f32,
+        cell_height: f32,
+        generation: u64,
+    ) where
+        T: EventListener,
+    {
+        if self.graphics.generation() != generation {
+            return;
+        }
+        let display_offset = self.grid.display_offset();
+        let screen_lines = self.screen_lines();
+        Arc::make_mut(&mut self.graphics).set_viewport(display_offset, screen_lines);
+        let (reply, advance) = Arc::make_mut(&mut self.graphics).apply_decoded_command(
+            cmd,
+            decoded,
+            cursor,
+            cell_width,
+            cell_height,
+        );
+        self.finish_kitty_graphics(cursor, reply, advance);
+    }
+
+    fn finish_kitty_graphics(
+        &mut self,
+        cursor: Point,
+        reply: Option<String>,
+        advance: Option<(usize, usize, bool)>,
+    ) where
+        T: EventListener,
+    {
+        if let Some(reply) = reply {
+            self.event_proxy.send_event(Event::PtyWrite(reply));
+        }
+        if let Some((cols, lines, _)) = advance {
+            // Kitty moves the cursor right by the placement width and down by its height,
+            // scrolling when that would move it past the bottom of the screen.
+            let screen_lines = self.screen_lines();
+            let lines_i32 = i32::try_from(lines).unwrap_or(i32::MAX);
+            let desired_line = cursor.line.0.saturating_add(lines_i32);
+            let bottom = screen_lines as i32 - 1;
+            let overflow = desired_line.saturating_sub(bottom).max(0) as usize;
+            let region_lines = (self.scroll_region.end - self.scroll_region.start).0.max(0) as usize;
+            let scroll_lines = overflow.min(region_lines);
+            if scroll_lines > 0 {
+                self.scroll_up(scroll_lines);
+            }
+            let target_line = desired_line
+                .saturating_sub(scroll_lines.min(i32::MAX as usize) as i32)
+                .min(bottom);
+            let target_col = cursor.column.0.saturating_add(cols);
+            self.goto(target_line, target_col);
+        }
+        self.mark_fully_damaged();
     }
 
     #[inline]
@@ -495,7 +658,12 @@ impl<T> Term<T> {
                 graphics.set_memory_limit(config.graphics_memory_limit);
                 Arc::new(graphics)
             },
-            inactive_graphics: Arc::new(GraphicsState::new()),
+            inactive_graphics: {
+                let mut graphics = GraphicsState::new();
+                graphics.set_memory_limit(config.graphics_memory_limit);
+                Arc::new(graphics)
+            },
+            theme_palette: None,
             cell_width: 10.0,
             cell_height: 20.0,
             config,
@@ -590,6 +758,12 @@ impl<T> Term<T> {
             self.keyboard_mode_stack = Vec::new();
             self.inactive_keyboard_mode_stack = Vec::new();
             self.mode.remove(TermMode::KITTY_KEYBOARD_PROTOCOL);
+        }
+
+        if self.config.graphics_memory_limit != old_config.graphics_memory_limit {
+            Arc::make_mut(&mut self.graphics).set_memory_limit(self.config.graphics_memory_limit);
+            Arc::make_mut(&mut self.inactive_graphics)
+                .set_memory_limit(self.config.graphics_memory_limit);
         }
 
         // Damage everything on config updates.
@@ -795,11 +969,15 @@ impl<T> Term<T> {
 
             // Alt screen starts with no images; primary graphics stay dormant.
             mem::swap(&mut self.graphics, &mut self.inactive_graphics);
-            Arc::make_mut(&mut self.graphics).clear();
+            if !self.graphics.is_empty() {
+                Arc::make_mut(&mut self.graphics).clear();
+            }
         } else {
             // Restore primary graphics and discard the alt screen's images.
             mem::swap(&mut self.graphics, &mut self.inactive_graphics);
-            Arc::make_mut(&mut self.inactive_graphics).clear();
+            if !self.inactive_graphics.is_empty() {
+                Arc::make_mut(&mut self.inactive_graphics).clear();
+            }
         }
 
         mem::swap(&mut self.keyboard_mode_stack, &mut self.inactive_keyboard_mode_stack);
@@ -838,8 +1016,16 @@ impl<T> Term<T> {
 
         // Scroll between origin and bottom
         self.grid.scroll_down(&region, lines);
-        let full_screen = region.start <= Line(0) && region.end >= Line(self.screen_lines() as i32);
-        Arc::make_mut(&mut self.graphics).scroll_down(region.start, region.end, lines, full_screen);
+        if !self.graphics.placements().is_empty() {
+            let full_screen =
+                region.start <= Line(0) && region.end >= Line(self.screen_lines() as i32);
+            Arc::make_mut(&mut self.graphics).scroll_down(
+                region.start,
+                region.end,
+                lines,
+                full_screen,
+            );
+        }
         self.mark_fully_damaged();
     }
 
@@ -859,8 +1045,16 @@ impl<T> Term<T> {
         self.selection = self.selection.take().and_then(|s| s.rotate(self, &region, lines as i32));
 
         self.grid.scroll_up(&region, lines);
-        let full_screen = region.start <= Line(0) && region.end >= Line(self.screen_lines() as i32);
-        Arc::make_mut(&mut self.graphics).scroll_up(region.start, region.end, lines, full_screen);
+        if !self.graphics.placements().is_empty() {
+            let full_screen =
+                region.start <= Line(0) && region.end >= Line(self.screen_lines() as i32);
+            Arc::make_mut(&mut self.graphics).scroll_up(
+                region.start,
+                region.end,
+                lines,
+                full_screen,
+            );
+        }
 
         // Scroll vi mode cursor.
         let viewport_top = Line(-(self.grid.display_offset() as i32));
@@ -882,7 +1076,9 @@ impl<T> Term<T> {
 
         // Clear grid.
         self.grid.reset_region(..);
-        Arc::make_mut(&mut self.graphics).clear();
+        if !self.graphics.is_empty() {
+            Arc::make_mut(&mut self.graphics).clear();
+        }
         self.mark_fully_damaged();
     }
 
@@ -1842,7 +2038,7 @@ impl<T: EventListener> Handler for Term<T> {
                 let cursor = self.grid.cursor.point;
 
                 // If clearing more than one line.
-                if cursor.line > 1 {
+                if cursor.line > 0 {
                     // Fully clear all lines before the current line.
                     self.grid.reset_region(..cursor.line);
                 }
@@ -1885,7 +2081,9 @@ impl<T: EventListener> Handler for Term<T> {
                 }
 
                 self.selection = None;
-                Arc::make_mut(&mut self.graphics).clear();
+                if !self.graphics.is_empty() {
+                    Arc::make_mut(&mut self.graphics).clear();
+                }
             },
             ansi::ClearMode::Saved if self.history_size() > 0 => {
                 self.grid.clear_history();
@@ -1925,8 +2123,12 @@ impl<T: EventListener> Handler for Term<T> {
         self.cursor_style = None;
         self.grid.reset();
         self.inactive_grid.reset();
-        Arc::make_mut(&mut self.graphics).clear();
-        Arc::make_mut(&mut self.inactive_graphics).clear();
+        if !self.graphics.is_empty() {
+            Arc::make_mut(&mut self.graphics).clear();
+        }
+        if !self.inactive_graphics.is_empty() {
+            Arc::make_mut(&mut self.inactive_graphics).clear();
+        }
         self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
         self.tabs = TabStops::new(self.columns());
         self.title_stack = Vec::new();
@@ -2602,7 +2804,7 @@ mod tests {
     use crate::index::{Column, Point, Side};
     use crate::selection::{Selection, SelectionType};
     use crate::term::cell::{Cell, Flags};
-    use crate::term::test::TermSize;
+    use crate::term::test::{TermSize, mock_term};
     use crate::vte::ansi::{self, CharsetIndex, Handler, StandardCharset};
 
     #[test]
@@ -3385,5 +3587,77 @@ mod tests {
         assert_eq!(version_number("0.1.2-dev"), 1_02);
         assert_eq!(version_number("1.2.3-dev"), 1_02_03);
         assert_eq!(version_number("999.99.99"), 9_99_99_99);
+    }
+
+    #[test]
+    fn clear_screen_above_from_second_line() {
+        let mut term = mock_term("abcd\r\nefgh\r\nijkl");
+        term.goto(1, 2);
+        term.clear_screen(ansi::ClearMode::Above);
+
+        assert_eq!(term.grid[Line(0)][Column(0)].c, ' ');
+        assert_eq!(term.grid[Line(0)][Column(3)].c, ' ');
+        assert_eq!(term.grid[Line(1)][Column(0)].c, ' ');
+        assert_eq!(term.grid[Line(1)][Column(2)].c, ' ');
+        assert_eq!(term.grid[Line(1)][Column(3)].c, 'h');
+        assert_eq!(term.grid[Line(2)][Column(0)].c, 'i');
+    }
+
+    #[test]
+    fn graphics_memory_limit_applies_to_alt_screen_and_live_reload() {
+        let initial_limit = 16 * 1024 * 1024;
+        let updated_limit = 128 * 1024 * 1024;
+        let size = TermSize::new(10, 5);
+        let config = Config { graphics_memory_limit: initial_limit, ..Config::default() };
+        let mut term = Term::new(config, &size, VoidListener);
+
+        assert_eq!(term.graphics.memory_limit(), initial_limit);
+        assert_eq!(term.inactive_graphics.memory_limit(), initial_limit);
+
+        term.set_options(Config { graphics_memory_limit: updated_limit, ..Config::default() });
+        assert_eq!(term.graphics.memory_limit(), updated_limit);
+        assert_eq!(term.inactive_graphics.memory_limit(), updated_limit);
+    }
+
+    #[test]
+    fn graphics_palette_overlays_osc_overrides_on_theme() {
+        let size = TermSize::new(10, 5);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+
+        let mut theme = default_graphics_palette();
+        theme[1] = [10, 20, 30];
+        theme[248] = [40, 50, 60];
+        term.set_graphics_palette(theme);
+
+        // Before OSC override, theme palette applies.
+        let p = term.graphics_palette();
+        assert_eq!(p[1], [10, 20, 30]);
+        assert_eq!(p[248], [40, 50, 60]);
+
+        // Dynamic OSC color override takes precedence over base theme palette.
+        term.set_color(1, Rgb { r: 200, g: 100, b: 50 });
+        term.set_color(NamedColor::Background as usize, Rgb { r: 1, g: 2, b: 3 });
+        let p = term.graphics_palette();
+        assert_eq!(p[1], [200, 100, 50]);
+        assert_eq!(p[248], [1, 2, 3]);
+    }
+
+    #[test]
+    fn queued_sync_graphics_preserves_snapshot_cursor_position() {
+        let size = TermSize::new(40, 20);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+
+        // Snapshot context when cursor is at (2, 4), then move cursor elsewhere before draining.
+        term.goto(2, 4);
+        let (snap_cursor, cw, ch, generation, palette) = term.graphics_context();
+        term.goto(15, 30);
+
+        let cmd =
+            GraphicsCommand::parse(b"a=T,i=1,f=32,s=1,v=1,c=4,r=2,C=1,q=2;/wAA/w==").unwrap();
+        term.handle_assembled_kitty_graphics_at(cmd, snap_cursor, cw, ch, generation, palette);
+
+        assert_eq!(term.graphics.placements().len(), 1);
+        assert_eq!(term.graphics.placements()[0].line, Line(2));
+        assert_eq!(term.graphics.placements()[0].column, Column(4));
     }
 }

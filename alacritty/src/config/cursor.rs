@@ -7,6 +7,7 @@ use alacritty_config_derive::{ConfigDeserialize, SerdeReplace};
 use alacritty_terminal::vte::ansi::{CursorShape as VteCursorShape, CursorStyle as VteCursorStyle};
 
 use crate::config::ui_config::Percentage;
+use crate::display::color::Rgb;
 
 /// The minimum blink interval value in milliseconds.
 const MIN_BLINK_INTERVAL: u64 = 10;
@@ -32,6 +33,12 @@ pub struct Cursor {
 pub struct CursorTrail {
     /// Enable the GPU cursor trail.
     pub enabled: bool,
+    /// Disable the cursor trail while on the alternate screen.
+    pub disable_in_alt_screen: bool,
+    /// Optional color override for the trail; falls back to the cursor color.
+    pub color: Option<Rgb>,
+    /// Opacity of the cursor trail (0.0 to 1.0).
+    pub opacity: Percentage,
     /// Fast and slow decay in milliseconds.
     pub decay: CursorTrailDecay,
     /// Horizontal and vertical movement required to start a trail, in cells.
@@ -64,6 +71,9 @@ impl Default for CursorTrail {
     fn default() -> Self {
         Self {
             enabled: false,
+            disable_in_alt_screen: false,
+            color: None,
+            opacity: Percentage::new(1.0),
             decay: CursorTrailDecay { fast: 100, slow: 400 },
             start_threshold: CursorTrailThreshold { horizontal: 2, vertical: 2 },
         }

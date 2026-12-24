@@ -599,6 +599,66 @@ This section documents the *[cursor]* table of the configuration file.
 
 	Default: _0.15_
 
+*trail* = { *<enabled>*, *<disable_in_alt_screen>*, *<color>*, *<opacity>*, *<decay>*, *<start_threshold>* }
+
+	GPU-accelerated cursor movement trail configuration.
+
+	*enabled* = _true_ | _false_
+
+		Enable the GPU cursor trail animation.
+
+		Default: _false_
+
+	*disable_in_alt_screen* = _true_ | _false_
+
+		Disable the cursor trail while inside the alternate screen.
+
+		Default: _false_
+
+	*color* = _"<string>"_ | _"None"_
+
+		Optional color override for the cursor trail. When _"None"_, the active
+		cursor color is used.
+
+		Default: _"None"_
+
+	*opacity* = _<float>_
+
+		Opacity of the cursor trail from _0.0_ to _1.0_.
+
+		Default: _1.0_
+
+	*decay* = { fast = _<integer>_, slow = _<integer>_ }
+
+		Fastest and slowest corner decay rates in milliseconds.
+
+		Default: { fast = _100_, slow = _400_ }
+
+	*start_threshold* = { horizontal = _<integer>_, vertical = _<integer>_ }
+
+		Minimum cursor jump distance in cells required to start a trail.
+
+		Default: { horizontal = _2_, vertical = _2_ }
+
+# GRAPHICS
+
+This section documents the *[graphics]* table of the configuration file.
+
+*memory_limit* = _<integer>_
+
+	Soft cap for stored decoded Kitty graphics image data in MiB. Valid
+	values are between _1_ and _4096_. Oldest unreferenced images are evicted
+	when the cap is exceeded; currently referenced images are retained.
+
+	Default: _64_
+
+*filter* = _"linear"_ | _"nearest"_
+
+	Texture sampling filter used when scaling Kitty graphics images. Use
+	_"nearest"_ for crisp pixel art, diagrams, or QR codes.
+
+	Default: _"linear"_
+
 # TERMINAL
 
 This section documents the *[terminal]* table of the configuration file.
@@ -741,8 +801,19 @@ post_processing = _true_++
 persist         = _false_++
 mouse.enabled   = _true_++
 binding         = { key = _"O"_, mods = _"Control|Shift"_ }++
-regex =
-_"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)[^\\u0000-\\u001F\\u007F-\\u009F<>\\"\\\\s{-}\\\\^⟨⟩`\\\\\\\\]+"_
+regex           =
+_"(ipfs:|ipns:|magnet:|mailto:|gemini://|_gopher://|https://|http://|news:|file:|_git://|ssh:|ftp://)[^\\u0000-\\u001F\\u007F-\\u009F<>\\"\\\\s{-}\\\\^⟨⟩`\\\\\\\\]+"_
+
+	The following binding copies git hashes to the clipboard when pressing
+	_"Control"_ + _"Shift"_ + _"H"_, without making them clickable with the
+	mouse or vi mode cursor (like the default URL hint).
+
+	Example:
+		*[[hints.enabled]]*++
+action        = _"Copy"_++
+mouse.enabled = _false_++
+binding       = { key = _"H"_, mods = _"Control|Shift"_ }++
+regex         = _"[a-f0-9]{40}|[a-f0-9]{7,8}"_
 
 # KEYBOARD
 

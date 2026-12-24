@@ -1,0 +1,40 @@
+# Maintainer: sysFaisal
+pkgname=shdk-alacritty-git
+pkgver=0.18.0.dev
+pkgrel=1
+pkgdesc='Personal Alacritty fork with Kitty graphics protocol and GPU cursor trail'
+arch=('x86_64' 'aarch64')
+url='https://github.com/sysFaisal/shdk_alacritty'
+license=('Apache-2.0' 'MIT' 'GPL-3.0-only')
+depends=('freetype2' 'fontconfig' 'libxi' 'libxcursor' 'libxrandr' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11')
+makedepends=('rust' 'cargo' 'cmake' 'scdoc' 'ncurses' 'git')
+provides=('alacritty' 'shdk-alacritty')
+conflicts=('alacritty')
+source=("git+${url}.git#branch=develop")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "$srcdir/shdk_alacritty"
+    printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+    cd "$srcdir/shdk_alacritty"
+    cargo build --release --locked --no-default-features --features=x11,wayland
+    scdoc < extra/man/alacritty.1.scd | gzip -c > extra/man/alacritty.1.gz
+    scdoc < extra/man/alacritty.5.scd | gzip -c > extra/man/alacritty.5.gz
+    scdoc < extra/man/alacritty-msg.1.scd | gzip -c > extra/man/alacritty-msg.1.gz
+    scdoc < extra/man/alacritty-bindings.5.scd | gzip -c > extra/man/alacritty-bindings.5.gz
+}
+
+package() {
+    cd "$srcdir/shdk_alacritty"
+    install -Dm755 target/release/alacritty "$pkgdir/usr/bin/alacritty"
+    install -Dm644 extra/man/alacritty.1.gz "$pkgdir/usr/share/man/man1/alacritty.1.gz"
+    install -Dm644 extra/man/alacritty.5.gz "$pkgdir/usr/share/man/man5/alacritty.5.gz"
+    install -Dm644 extra/man/alacritty-msg.1.gz "$pkgdir/usr/share/man/man1/alacritty-msg.1.gz"
+    install -Dm644 extra/man/alacritty-bindings.5.gz "$pkgdir/usr/share/man/man5/alacritty-bindings.5.gz"
+    install -Dm644 extra/linux/Alacritty.desktop "$pkgdir/usr/share/applications/Alacritty.desktop"
+    install -Dm644 extra/logo/alacritty-term.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/Alacritty.svg"
+    install -Dm644 LICENSE.md "$pkgdir/usr/share/licenses/$pkgname/LICENSE.md"
+}

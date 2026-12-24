@@ -15,7 +15,12 @@ use log::error;
 use polling::{Event as PollingEvent, Events, PollMode, Poller};
 
 use crate::event::{self, Event, EventListener, WindowSize};
-use crate::graphics::{GraphicsStreamItem, GraphicsStreamParser};
+use crate::graphics::{
+    DecodedImage, GraphicsCommand, GraphicsPalette, GraphicsStreamItem, GraphicsStreamParser,
+    should_decode_async,
+};
+use crate::index::Point;
+use crate::notifications::NotificationState;
 use crate::sync::FairMutex;
 use crate::term::Term;
 use crate::{thread, tty};
@@ -51,6 +56,7 @@ pub struct EventLoop<T: tty::EventedPty, U: EventListener> {
     tx: Sender<Msg>,
     terminal: Arc<FairMutex<Term<U>>>,
     event_proxy: U,
+    graphics_decoder: GraphicsDecoder,
     drain_on_exit: bool,
     ref_test: bool,
 }
@@ -77,6 +83,7 @@ where
             rx: PeekableReceiver::new(rx),
             terminal,
             event_proxy,
+            graphics_decoder: GraphicsDecoder::default(),
             drain_on_exit,
             ref_test,
         })
@@ -154,8 +161,20 @@ where
             // Parse the incoming bytes.
             let terminal = &mut **terminal;
             let parser = &mut state.parser;
+            let notifications = &mut state.notifications;
+            let event_proxy = &self.event_proxy;
             state.graphics_parser.advance(&buf[..unprocessed], |item| match item {
                 GraphicsStreamItem::Text(text) => parser.advance(terminal, text),
+                GraphicsStreamItem::Osc9(bytes) => {
+                    if let Some(notif) = notifications.parse_osc9(&bytes) {
+                        event_proxy.send_event(Event::Notification(notif));
+                    }
+                },
+                GraphicsStreamItem::Osc99(bytes) => {
+                    if let Some(notif) = notifications.parse_osc99(&bytes) {
+                        event_proxy.send_event(Event::Notification(notif));
+                    }
+                },
                 GraphicsStreamItem::Graphics(bytes) => {
                     // Inside a synchronized update (CSI ?2026h) the parser holds the preceding
                     // text, including cursor moves, in its sync buffer. Flush it so the graphics
@@ -163,7 +182,36 @@ where
                     if parser.sync_bytes_count() > 0 {
                         parser.stop_sync(terminal);
                     }
-                    terminal.handle_kitty_graphics(&bytes)
+                    if let Some(cmd) = terminal.assemble_kitty_graphics(&bytes) {
+                        if should_decode_async(&cmd) {
+                            let (cursor, cell_width, cell_height, generation, palette) =
+                                terminal.graphics_context();
+                            self.graphics_decoder.submit(
+                                &self.poll,
+                                GraphicsDecodeJob {
+                                    cmd,
+                                    cursor,
+                                    cell_width,
+                                    cell_height,
+                                    generation,
+                                    palette,
+                                },
+                            );
+                        } else if self.graphics_decoder.has_in_flight() {
+                            let (cursor, cell_width, cell_height, generation, palette) =
+                                terminal.graphics_context();
+                            self.graphics_decoder.queue_sync(GraphicsDecodeJob {
+                                cmd,
+                                cursor,
+                                cell_width,
+                                cell_height,
+                                generation,
+                                palette,
+                            });
+                        } else {
+                            terminal.handle_assembled_kitty_graphics(cmd);
+                        }
+                    }
                 },
             });
 
@@ -255,8 +303,17 @@ where
                     }
                 }
 
+                let applied_graphics = self.graphics_decoder.has_ready()
+                    && {
+                        let mut terminal = self.terminal.lock();
+                        self.graphics_decoder.drain(&mut terminal)
+                    };
+                if applied_graphics {
+                    self.event_proxy.send_event(Event::Wakeup);
+                }
+
                 // Handle synchronized update timeout.
-                if events.is_empty() && self.rx.peek().is_none() {
+                if !applied_graphics && events.is_empty() && self.rx.peek().is_none() {
                     state.parser.stop_sync(&mut *self.terminal.lock());
                     self.event_proxy.send_event(Event::Wakeup);
                     continue;
@@ -417,6 +474,7 @@ pub struct State {
     writing: Option<Writing>,
     parser: ansi::Processor,
     graphics_parser: GraphicsStreamParser,
+    notifications: NotificationState,
 }
 
 impl State {
@@ -467,6 +525,142 @@ impl Writing {
     #[inline]
     fn finished(&self) -> bool {
         self.written >= self.source.len()
+    }
+}
+
+struct GraphicsDecodeJob {
+    cmd: GraphicsCommand,
+    cursor: Point,
+    cell_width: f32,
+    cell_height: f32,
+    generation: u64,
+    palette: Arc<GraphicsPalette>,
+}
+
+struct GraphicsDecodeResult {
+    cmd: GraphicsCommand,
+    decoded: Result<DecodedImage, &'static str>,
+    cursor: Point,
+    cell_width: f32,
+    cell_height: f32,
+    generation: u64,
+}
+
+enum PendingGraphicsOp {
+    InFlightDecode,
+    Sync(GraphicsDecodeJob),
+}
+
+/// Single-thread FIFO background decoder for heavy Kitty graphics payloads.
+/// Preserves command ordering relative to synchronous `Put`/`Delete`/`Query` ops.
+#[derive(Default)]
+struct GraphicsDecoder {
+    tx: Option<Sender<GraphicsDecodeJob>>,
+    rx: Option<Receiver<GraphicsDecodeResult>>,
+    pending: VecDeque<PendingGraphicsOp>,
+    in_flight: usize,
+}
+
+impl GraphicsDecoder {
+    fn has_in_flight(&self) -> bool {
+        self.in_flight > 0
+    }
+
+    fn has_ready(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn queue_sync(&mut self, job: GraphicsDecodeJob) {
+        self.pending.push_back(PendingGraphicsOp::Sync(job));
+    }
+
+    fn submit(&mut self, poll: &Arc<Poller>, job: GraphicsDecodeJob) {
+        if self.tx.is_none() {
+            let (job_tx, job_rx) = mpsc::channel::<GraphicsDecodeJob>();
+            let (res_tx, res_rx) = mpsc::channel::<GraphicsDecodeResult>();
+            let poller = Arc::clone(poll);
+            thread::spawn_named("kitty graphics", move || {
+                while let Ok(job) = job_rx.recv() {
+                    let decoded = crate::graphics::decode_command_payload_with_palette(
+                        &job.cmd,
+                        Some(job.palette.as_ref()),
+                    );
+                    if res_tx
+                        .send(GraphicsDecodeResult {
+                            cmd: job.cmd,
+                            decoded,
+                            cursor: job.cursor,
+                            cell_width: job.cell_width,
+                            cell_height: job.cell_height,
+                            generation: job.generation,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let _ = poller.notify();
+                }
+            });
+            self.tx = Some(job_tx);
+            self.rx = Some(res_rx);
+        }
+
+        if let Some(tx) = &self.tx {
+            if tx.send(job).is_ok() {
+                self.in_flight += 1;
+                self.pending.push_back(PendingGraphicsOp::InFlightDecode);
+            }
+        }
+    }
+
+    fn drain<U: EventListener>(&mut self, terminal: &mut Term<U>) -> bool {
+        let mut applied = false;
+        while let Some(front) = self.pending.front() {
+            match front {
+                PendingGraphicsOp::Sync(_) => {
+                    let Some(PendingGraphicsOp::Sync(job)) = self.pending.pop_front() else {
+                        break;
+                    };
+                    terminal.handle_assembled_kitty_graphics_at(
+                        job.cmd,
+                        job.cursor,
+                        job.cell_width,
+                        job.cell_height,
+                        job.generation,
+                        job.palette,
+                    );
+                    applied = true;
+                },
+                PendingGraphicsOp::InFlightDecode => {
+                    let Some(rx) = &self.rx else {
+                        self.pending.pop_front();
+                        self.in_flight = self.in_flight.saturating_sub(1);
+                        continue;
+                    };
+                    match rx.try_recv() {
+                        Ok(res) => {
+                            self.pending.pop_front();
+                            self.in_flight = self.in_flight.saturating_sub(1);
+                            terminal.apply_decoded_kitty_graphics(
+                                res.cmd,
+                                res.decoded,
+                                res.cursor,
+                                res.cell_width,
+                                res.cell_height,
+                                res.generation,
+                            );
+                            applied = true;
+                        },
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            self.pending.pop_front();
+                            self.in_flight = self.in_flight.saturating_sub(1);
+                        },
+                    }
+                },
+            }
+        }
+        applied
     }
 }
 

@@ -825,6 +825,8 @@ impl Display {
         }
         terminal.reset_damage();
 
+        let in_alt_screen = terminal.mode().contains(TermMode::ALT_SCREEN);
+        let next_graphics_frame = terminal.advance_graphics_animations(Instant::now());
         let graphics = terminal.graphics.clone();
 
         // Kitty z-order: placements with z < 0 must be visible above cell backgrounds
@@ -917,66 +919,97 @@ impl Display {
         // (image_id, placement_id, viewport_line, row, col) of the previous placeholder cell.
         let mut prev_tile: Option<(u32, u32, usize, usize, usize)> = None;
 
-        for cell in &mut grid_cells {
-            if cell.character != '\u{10EEEE}' {
-                continue;
+        if !graphics.virtual_placements().is_empty() {
+            for cell in &mut grid_cells {
+                if cell.character != '\u{10EEEE}' {
+                    continue;
+                }
+                let low_id =
+                    ((cell.fg.r as u32) << 16) | ((cell.fg.g as u32) << 8) | (cell.fg.b as u32);
+                let placement_id = cell.underline_color.map_or(0, |c| {
+                    ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32)
+                });
+                let zerowidth = cell.extra.as_ref().and_then(|e| e.zerowidth.as_ref());
+                let r =
+                    zerowidth.and_then(|z| z.first()).and_then(|&c| diacritic_to_num(c as u32));
+                let c = zerowidth.and_then(|z| z.get(1)).and_then(|&c| diacritic_to_num(c as u32));
+                let msb =
+                    zerowidth.and_then(|z| z.get(2)).and_then(|&c| diacritic_to_num(c as u32));
+
+                let prev_left = prev_tile.filter(|&(pid, pplace, pline, _, pcol)| {
+                    pid & 0x00FF_FFFF == low_id
+                        && pplace == placement_id
+                        && pline == cell.point.line
+                        && pcol + 1 == cell.point.column.0
+                });
+                let msb_val = match msb {
+                    Some(msb) => msb as u32,
+                    None => prev_left.map_or(0, |(pid, ..)| pid >> 24),
+                };
+                let image_id = low_id | (msb_val << 24);
+
+                let prev_same = prev_tile.filter(|&(pid, pplace, pline, _, pcol)| {
+                    pid == image_id
+                        && pplace == placement_id
+                        && pline == cell.point.line
+                        && pcol + 1 == cell.point.column.0
+                });
+                let (row, col) = match (r, c) {
+                    (Some(row), Some(col)) => (row, col),
+                    (Some(row), None) => {
+                        (row, prev_same.map_or(0, |(_, _, _, _, pcol)| pcol + 1))
+                    },
+                    (None, Some(col)) => {
+                        (prev_same.map_or(0, |(_, _, _, prow, _)| prow), col)
+                    },
+                    (None, None) => match prev_same {
+                        Some((_, _, _, prow, pcol)) => (prow, pcol + 1),
+                        None => (0, 0),
+                    },
+                };
+
+                prev_tile = Some((image_id, placement_id, cell.point.line, row, col));
+                placeholder_tiles.push(PlaceholderTile {
+                    point: cell.point,
+                    image_id,
+                    placement_id,
+                    row,
+                    col,
+                });
+
+                // Suppress character glyph and diacritics so FreeType doesn't draw '■'
+                cell.character = ' ';
+                cell.extra = None;
             }
-            let low_id =
-                ((cell.fg.r as u32) << 16) | ((cell.fg.g as u32) << 8) | (cell.fg.b as u32);
-            let placement_id = cell.underline_color.map_or(0, |c| {
-                ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32)
-            });
-            let zerowidth = cell.extra.as_ref().and_then(|e| e.zerowidth.as_ref());
-            let r = zerowidth.and_then(|z| z.first()).and_then(|&c| diacritic_to_num(c as u32));
-            let c = zerowidth.and_then(|z| z.get(1)).and_then(|&c| diacritic_to_num(c as u32));
-            let msb = zerowidth.and_then(|z| z.get(2)).and_then(|&c| diacritic_to_num(c as u32));
-
-            let prev_left = prev_tile.filter(|&(pid, pplace, pline, _, pcol)| {
-                pid & 0x00FF_FFFF == low_id
-                    && pplace == placement_id
-                    && pline == cell.point.line
-                    && pcol + 1 == cell.point.column.0
-            });
-            let msb_val = match msb {
-                Some(msb) => msb as u32,
-                None => prev_left.map_or(0, |(pid, ..)| pid >> 24),
-            };
-            let image_id = low_id | (msb_val << 24);
-
-            let prev_same = prev_tile.filter(|&(pid, pplace, pline, _, pcol)| {
-                pid == image_id
-                    && pplace == placement_id
-                    && pline == cell.point.line
-                    && pcol + 1 == cell.point.column.0
-            });
-            let (row, col) = match (r, c) {
-                (Some(row), Some(col)) => (row, col),
-                (Some(row), None) => {
-                    (row, prev_same.map_or(0, |(_, _, _, _, pcol)| pcol + 1))
-                },
-                (None, Some(col)) => {
-                    (prev_same.map_or(0, |(_, _, _, prow, _)| prow), col)
-                },
-                (None, None) => match prev_same {
-                    Some((_, _, _, prow, pcol)) => (prow, pcol + 1),
-                    None => (0, 0),
-                },
-            };
-
-            prev_tile = Some((image_id, placement_id, cell.point.line, row, col));
-            placeholder_tiles.push(PlaceholderTile {
-                point: cell.point,
-                image_id,
-                placement_id,
-                row,
-                col,
-            });
-
-            // Suppress character glyph and diacritics so FreeType doesn't draw '■'
-            cell.character = ' ';
-            cell.extra = None;
         }
 
+        self.renderer.prepare_images(
+            &size_info,
+            &graphics,
+            display_offset,
+            &placeholder_tiles,
+            config.graphics.filter,
+        );
+        for placement in graphics.placements() {
+            if placement.parent_image_id == 0 {
+                continue;
+            }
+            if let Some((viewport_line, viewport_col)) =
+                graphics.placement_viewport_origin(placement, display_offset, &placeholder_tiles)
+            {
+                let x = size_info.padding_x() + viewport_col as f32 * size_info.cell_width();
+                let y = size_info.padding_y() + viewport_line as f32 * size_info.cell_height();
+                let w = placement.columns as f32 * size_info.cell_width();
+                let h = placement.lines as f32 * size_info.cell_height();
+                self.damage_tracker.frame().add_viewport_rect(
+                    &size_info,
+                    x as i32,
+                    y as i32,
+                    w as i32,
+                    h as i32,
+                );
+            }
+        }
         self.renderer.draw_images(
             &size_info,
             &graphics,
@@ -1031,7 +1064,14 @@ impl Display {
         );
         self.placeholder_tiles = placeholder_tiles;
 
-        if config.cursor.trail.enabled {
+        if let Some(wait) = next_graphics_frame {
+            let timer_id = TimerId::new(Topic::GraphicsAnimation, self.window.id());
+            scheduler.schedule(Event::new(EventType::Frame, self.window.id()), wait, false, timer_id);
+        }
+
+        let trail_allowed = config.cursor.trail.enabled
+            && !(config.cursor.trail.disable_in_alt_screen && in_alt_screen);
+        if trail_allowed {
             let trail = self.cursor_trail.update(
                 cursor,
                 &size_info,
@@ -1040,7 +1080,13 @@ impl Display {
                 config.cursor.trail.decay.fast,
                 config.cursor.trail.decay.slow,
                 config.cursor.trail.threshold(),
-            );
+            ).map(|mut trail| {
+                if let Some(color) = config.cursor.trail.color {
+                    trail.color = color;
+                }
+                trail.opacity = config.cursor.trail.opacity.as_f32();
+                trail
+            });
 
             let current_damage = trail.as_ref().map(|trail| {
                 let min_x =
@@ -1087,9 +1133,17 @@ impl Display {
         if self.cursor_trail.is_animating() {
             let timer_id = TimerId::new(Topic::CursorTrail, self.window.id());
             if !scheduler.scheduled(timer_id) {
+                let interval = self
+                    .window
+                    .current_monitor()
+                    .and_then(|monitor| monitor.refresh_rate_millihertz())
+                    .filter(|&mhz| mhz > 0)
+                    .map_or(Duration::from_millis(8), |mhz| {
+                        Duration::from_secs_f64((1000.0 / f64::from(mhz)).clamp(0.004, 0.033))
+                    });
                 scheduler.schedule(
                     Event::new(EventType::Frame, self.window.id()),
-                    Duration::from_millis(8),
+                    interval,
                     false,
                     timer_id,
                 );

@@ -7,6 +7,7 @@ use serde::de::{Error as SerdeError, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use alacritty_config_derive::SerdeReplace;
+use alacritty_terminal::graphics::GraphicsPalette;
 use alacritty_terminal::term::color::COUNT;
 use alacritty_terminal::vte::ansi::{NamedColor, Rgb as VteRgb};
 
@@ -136,6 +137,32 @@ impl List {
         }
 
         debug_assert!(index == 256);
+    }
+
+    /// Build a Kitty 0.50 `f=8`/`f=16` palette from the active terminal theme colors.
+    pub fn to_graphics_palette(&self, colors: &Colors) -> GraphicsPalette {
+        let mut palette = [[0u8; 3]; 256];
+        for (i, slot) in palette.iter_mut().enumerate().take(248) {
+            let c = self[i];
+            *slot = [c.r, c.g, c.b];
+        }
+        let bg = self[NamedColor::Background];
+        let fg = self[NamedColor::Foreground];
+        let sel_bg = colors.selection.background.color(fg, bg);
+        let sel_fg = colors.selection.foreground.color(fg, bg);
+        let cur_bg = colors.cursor.background.color(fg, bg);
+        let cur_fg = colors.cursor.foreground.color(fg, bg);
+        let url_color = self[NamedColor::Blue];
+
+        palette[248] = [bg.r, bg.g, bg.b];
+        palette[249] = [fg.r, fg.g, fg.b];
+        palette[250] = [sel_bg.r, sel_bg.g, sel_bg.b];
+        palette[251] = [sel_fg.r, sel_fg.g, sel_fg.b];
+        palette[252] = [cur_bg.r, cur_bg.g, cur_bg.b];
+        palette[253] = [cur_fg.r, cur_fg.g, cur_fg.b];
+        palette[254] = [url_color.r, url_color.g, url_color.b];
+        palette[255] = [255, 255, 255];
+        palette
     }
 }
 

@@ -15,6 +15,10 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 - Fixed `alacritty-escapes(7)` manpage missing from macOS install
 - Added the `Open Alacritty here` entry to the right-click context menu for folders on Windows
 
+### Added
+
+- macOS window menu and associated key bindings
+
 ### Fixed
 
 - Spurious "Failed to set new owner of XCB selection" warnings on X11
@@ -23,6 +27,8 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 - Unbounded per-cell memory usage for zero-width cells
 - Unbounded Kitty keyboard mode stack size
 - Keyboard and mouse bindings missing from `alacritty msg get-config` output
+- Crash when scrolling in region while looking at scrollback
+- Freezing when searching partially truncated fullwidth characters
 
 ## 0.17.0
 
