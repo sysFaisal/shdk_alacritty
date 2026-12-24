@@ -192,6 +192,7 @@ impl WindowContext {
         // access it.
         let mut terminal = Term::new(config.term_options(), &display.size_info, event_proxy.clone());
         terminal.set_cell_size(display.size_info.cell_width(), display.size_info.cell_height());
+        terminal.set_graphics_palette(display.colors.to_graphics_palette(&config.colors));
         let terminal = Arc::new(FairMutex::new(terminal));
 
         // Create the PTY.
@@ -266,7 +267,10 @@ impl WindowContext {
         self.config = self.window_config.override_config_rc(self.config.clone());
 
         self.display.update_config(&self.config);
-        self.terminal.lock().set_options(self.config.term_options());
+        let mut terminal = self.terminal.lock();
+        terminal.set_options(self.config.term_options());
+        terminal.set_graphics_palette(self.display.colors.to_graphics_palette(&self.config.colors));
+        drop(terminal);
 
         // Reload cursor if its thickness has changed.
         if (old_config.cursor.thickness() - self.config.cursor.thickness()).abs() > f32::EPSILON {

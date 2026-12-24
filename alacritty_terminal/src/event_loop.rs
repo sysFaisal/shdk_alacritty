@@ -16,7 +16,8 @@ use polling::{Event as PollingEvent, Events, PollMode, Poller};
 
 use crate::event::{self, Event, EventListener, WindowSize};
 use crate::graphics::{
-    DecodedImage, GraphicsCommand, GraphicsStreamItem, GraphicsStreamParser, should_decode_async,
+    DecodedImage, GraphicsCommand, GraphicsPalette, GraphicsStreamItem, GraphicsStreamParser,
+    should_decode_async,
 };
 use crate::index::Point;
 use crate::sync::FairMutex;
@@ -170,7 +171,7 @@ where
                     }
                     if let Some(cmd) = terminal.assemble_kitty_graphics(&bytes) {
                         if should_decode_async(&cmd) {
-                            let (cursor, cell_width, cell_height, generation) =
+                            let (cursor, cell_width, cell_height, generation, palette) =
                                 terminal.graphics_context();
                             self.graphics_decoder.submit(
                                 &self.poll,
@@ -180,6 +181,7 @@ where
                                     cell_width,
                                     cell_height,
                                     generation,
+                                    palette,
                                 },
                             );
                         } else if self.graphics_decoder.has_in_flight() {
@@ -509,6 +511,7 @@ struct GraphicsDecodeJob {
     cell_width: f32,
     cell_height: f32,
     generation: u64,
+    palette: Arc<GraphicsPalette>,
 }
 
 struct GraphicsDecodeResult {
@@ -555,7 +558,10 @@ impl GraphicsDecoder {
             let poller = Arc::clone(poll);
             thread::spawn_named("kitty graphics", move || {
                 while let Ok(job) = job_rx.recv() {
-                    let decoded = crate::graphics::decode_command_payload(&job.cmd);
+                    let decoded = crate::graphics::decode_command_payload_with_palette(
+                        &job.cmd,
+                        Some(job.palette.as_ref()),
+                    );
                     if res_tx
                         .send(GraphicsDecodeResult {
                             cmd: job.cmd,

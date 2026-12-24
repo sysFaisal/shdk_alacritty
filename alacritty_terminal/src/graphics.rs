@@ -84,6 +84,10 @@ pub struct GraphicsCommand {
     pub image_number: u32,     // I= number of images for d=n/N
     pub src_width: u32,        // w= crop width
     pub src_height: u32,       // h= crop height
+    pub parent_image_id: u32,  // P= parent image id for relative placement
+    pub parent_placement_id: u32, // Q= parent placement id for relative placement
+    pub rel_h: i32,            // H= horizontal offset in cells from parent
+    pub rel_v: i32,            // V= vertical offset in cells from parent
     pub compression: Option<Compression>, // o= compression (only "z" supported)
     pub query_action: Option<char>,       // e= feature query target action
     pub query_keys: Vec<(String, String)>, // non-empty only for e= feature queries
@@ -125,6 +129,10 @@ impl GraphicsCommand {
             image_number: 0,
             src_width: 0,
             src_height: 0,
+            parent_image_id: 0,
+            parent_placement_id: 0,
+            rel_h: 0,
+            rel_v: 0,
             compression: None,
             query_action: None,
             query_keys: Vec::new(),
@@ -187,6 +195,10 @@ impl GraphicsCommand {
                     "v" => cmd.height = val.parse().unwrap_or(0),
                     "w" => cmd.src_width = val.parse().unwrap_or(0),
                     "h" => cmd.src_height = val.parse().unwrap_or(0),
+                    "P" => cmd.parent_image_id = val.parse().unwrap_or(0),
+                    "Q" => cmd.parent_placement_id = val.parse().unwrap_or(0),
+                    "H" => cmd.rel_h = val.parse().unwrap_or(0),
+                    "V" => cmd.rel_v = val.parse().unwrap_or(0),
                     "S" => cmd.data_sz = val.parse().unwrap_or(0),
                     "O" => cmd.data_offset = val.parse().unwrap_or(0),
                     "I" => cmd.image_number = val.parse().unwrap_or(0),
@@ -324,7 +336,31 @@ pub struct ImagePlacement {
     pub src_h: u32,
     pub cell_x_offset: u16,
     pub cell_y_offset: u16,
+    pub parent_image_id: u32,
+    pub parent_placement_id: u32,
+    pub rel_h: i32,
+    pub rel_v: i32,
 }
+
+/// Active 256-entry RGB palette used for Kitty 0.50 indexed color formats (`f=8`/`f=16`).
+/// Indices `0..=247` map to ANSI/cube/grayscale colors; `248..=255` map to special theme slots:
+/// bg (248), fg (249), selection bg (250), selection fg (251), cursor (252), cursor text (253),
+/// URL highlight (254), reserved (255).
+pub type GraphicsPalette = [[u8; 3]; 256];
+
+/// Build the default xterm 256-color fallback palette for `f=8`/`f=16`.
+pub fn default_graphics_palette() -> GraphicsPalette {
+    let mut palette = [[0u8; 3]; 256];
+    let mut i = 0;
+    while i < 256 {
+        palette[i] = palette_rgb(i as u8);
+        i += 1;
+    }
+    palette
+}
+
+/// Maximum supported depth for chained relative placements (`P`/`Q`/`H`/`V`).
+pub const MAX_RELATIVE_PLACEMENT_DEPTH: usize = 8;
 
 /// Return freed heap pages to the OS on glibc systems after large image removals.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -381,6 +417,7 @@ pub struct GraphicsState {
     screen_lines: usize,
     memory_limit: usize,
     generation: u64,
+    palette: Option<Arc<GraphicsPalette>>,
 }
 
 impl GraphicsState {
@@ -397,6 +434,16 @@ impl GraphicsState {
     /// Set the maximum stored image memory in bytes.
     pub fn set_memory_limit(&mut self, limit: usize) {
         self.memory_limit = limit;
+    }
+
+    /// Set the active theme palette used when decoding `f=8`/`f=16` indexed images.
+    pub fn set_palette(&mut self, palette: Arc<GraphicsPalette>) {
+        self.palette = Some(palette);
+    }
+
+    /// Return the configured theme palette, if one has been provided.
+    pub fn palette(&self) -> Option<&Arc<GraphicsPalette>> {
+        self.palette.as_ref()
     }
 
     pub(crate) fn memory_limit(&self) -> usize {
@@ -445,13 +492,18 @@ impl GraphicsState {
         let shift = lines.min(i32::MAX as usize) as i32;
         if full_screen {
             for placement in &mut self.placements {
-                placement.line = Line(placement.line.0.saturating_sub(shift));
+                if placement.parent_image_id == 0 {
+                    placement.line = Line(placement.line.0.saturating_sub(shift));
+                }
             }
             // Keep placements that haven't scrolled infinitely far into history (-50,000 lines).
-            self.placements.retain(|p| p.line.0 > -50000);
+            self.placements.retain(|p| p.parent_image_id != 0 || p.line.0 > -50000);
         } else {
             let (origin, end) = (origin.0, end.0);
             for placement in &mut self.placements {
+                if placement.parent_image_id != 0 {
+                    continue;
+                }
                 let p_end =
                     placement.line.0.saturating_add(placement.lines.min(i32::MAX as usize) as i32);
                 if placement.line.0 >= origin && p_end <= end {
@@ -459,6 +511,8 @@ impl GraphicsState {
                 }
             }
         }
+        self.prune_orphaned_children();
+        self.resolve_relative_placements();
     }
 
     /// Scroll placements down when the grid scrolls down.
@@ -469,11 +523,16 @@ impl GraphicsState {
         let shift = lines.min(i32::MAX as usize) as i32;
         if full_screen {
             for placement in &mut self.placements {
-                placement.line = Line(placement.line.0.saturating_add(shift));
+                if placement.parent_image_id == 0 {
+                    placement.line = Line(placement.line.0.saturating_add(shift));
+                }
             }
         } else {
             let (origin, end) = (origin.0, end.0);
             for placement in &mut self.placements {
+                if placement.parent_image_id != 0 {
+                    continue;
+                }
                 let p_end =
                     placement.line.0.saturating_add(placement.lines.min(i32::MAX as usize) as i32);
                 if placement.line.0 >= origin && p_end <= end {
@@ -481,6 +540,7 @@ impl GraphicsState {
                 }
             }
         }
+        self.resolve_relative_placements();
     }
 
     /// Clear all images, placements and partial uploads (screen clear/reset/alt screen).
@@ -503,18 +563,199 @@ impl GraphicsState {
     }
 
     /// Remove placements of `image_id`, or only the one with `placement_id` when nonzero.
-    fn drop_placements(&mut self, image_id: u32, placement_id: u32) {
+    /// Returns image IDs of any relative child placements that were cascade-deleted.
+    fn drop_placements(&mut self, image_id: u32, placement_id: u32) -> Vec<u32> {
         self.placements.retain(|p| {
             !(p.image_id == image_id && (placement_id == 0 || p.placement_id == placement_id))
         });
+        self.prune_orphaned_children()
     }
 
-    fn remove_virtual_placements(&mut self, image_id: u32, placement_id: u32) {
+    fn remove_virtual_placements(&mut self, image_id: u32, placement_id: u32) -> Vec<u32> {
         if placement_id == 0 {
             self.virtual_placements.retain(|&(id, _), _| id != image_id);
         } else {
             self.virtual_placements.remove(&(image_id, placement_id));
         }
+        self.prune_orphaned_children()
+    }
+
+    /// Remove relative child placements whose parent placement no longer exists.
+    /// Returns the image IDs of the removed child placements.
+    fn prune_orphaned_children(&mut self) -> Vec<u32> {
+        let mut removed_ids = Vec::new();
+        loop {
+            let mut to_remove: Vec<usize> = Vec::new();
+            for (idx, p) in self.placements.iter().enumerate() {
+                if p.parent_image_id == 0 {
+                    continue;
+                }
+                let has_direct_parent = self.placements.iter().any(|cand| {
+                    cand.image_id == p.parent_image_id
+                        && cand.placement_id == p.parent_placement_id
+                });
+                let has_virtual_parent =
+                    self.virtual_placement(p.parent_image_id, p.parent_placement_id).is_some();
+                if !has_direct_parent && !has_virtual_parent {
+                    to_remove.push(idx);
+                }
+            }
+            if to_remove.is_empty() {
+                break;
+            }
+            for idx in to_remove.into_iter().rev() {
+                removed_ids.push(self.placements.swap_remove(idx).image_id);
+            }
+        }
+        removed_ids
+    }
+
+    /// Validate a relative placement (`P`/`Q`) against existing placements, cycles, and depth.
+    fn validate_relative_parent(
+        &self,
+        image_id: u32,
+        placement_id: u32,
+        parent_image_id: u32,
+        parent_placement_id: u32,
+        unicode_placement: bool,
+    ) -> Result<(), &'static str> {
+        if unicode_placement {
+            return Err("EINVAL: relative placement cannot be virtual");
+        }
+        if parent_image_id == image_id && parent_placement_id == placement_id {
+            return Err("ECYCLE");
+        }
+        let mut cur_id = parent_image_id;
+        let mut cur_pid = parent_placement_id;
+        let mut depth = 1usize;
+        let mut visited: Vec<(u32, u32)> = Vec::new();
+
+        loop {
+            if placement_id != 0 && cur_id == image_id && cur_pid == placement_id {
+                return Err("ECYCLE");
+            }
+            if visited.contains(&(cur_id, cur_pid)) {
+                return Err("ECYCLE");
+            }
+            if depth > MAX_RELATIVE_PLACEMENT_DEPTH {
+                return Err("ETOODEEP");
+            }
+            visited.push((cur_id, cur_pid));
+
+            if let Some(parent) = self
+                .placements
+                .iter()
+                .find(|p| p.image_id == cur_id && p.placement_id == cur_pid)
+            {
+                if parent.parent_image_id == 0 {
+                    return Ok(());
+                }
+                cur_id = parent.parent_image_id;
+                cur_pid = parent.parent_placement_id;
+                depth += 1;
+            } else if self.virtual_placement(cur_id, cur_pid).is_some() {
+                return Ok(());
+            } else {
+                return Err("ENOPARENT");
+            }
+        }
+    }
+
+    /// Recompute cached `(line, column)` of direct-parent relative placements.
+    fn resolve_relative_placements(&mut self) {
+        for _ in 0..=MAX_RELATIVE_PLACEMENT_DEPTH {
+            let mut changed = false;
+            for i in 0..self.placements.len() {
+                let (pid, ppid, rel_h, rel_v) = {
+                    let p = &self.placements[i];
+                    (p.parent_image_id, p.parent_placement_id, p.rel_h, p.rel_v)
+                };
+                if pid == 0 {
+                    continue;
+                }
+                if let Some((pline, pcol)) = self
+                    .placements
+                    .iter()
+                    .find(|cand| cand.image_id == pid && cand.placement_id == ppid)
+                    .map(|cand| (cand.line.0, cand.column.0))
+                {
+                    let new_line = Line(pline.saturating_add(rel_v));
+                    let new_col = Column((pcol as i32).saturating_add(rel_h).max(0) as usize);
+                    let p = &mut self.placements[i];
+                    if p.line != new_line || p.column != new_col {
+                        p.line = new_line;
+                        p.column = new_col;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// Resolve a placement's top-left viewport cell `(viewport_line, viewport_col)`.
+    /// Handles both direct-parent and virtual-placement-parent relative chains.
+    pub fn placement_viewport_origin(
+        &self,
+        placement: &ImagePlacement,
+        display_offset: usize,
+        tiles: &[PlaceholderTile],
+    ) -> Option<(i32, i32)> {
+        if placement.parent_image_id == 0 {
+            return Some((
+                placement.line.0.saturating_add(display_offset as i32),
+                placement.column.0 as i32,
+            ));
+        }
+
+        let mut acc_h = placement.rel_h;
+        let mut acc_v = placement.rel_v;
+        let mut cur_id = placement.parent_image_id;
+        let mut cur_pid = placement.parent_placement_id;
+        let mut visited: Vec<(u32, u32)> = vec![(placement.image_id, placement.placement_id)];
+
+        for _ in 0..=MAX_RELATIVE_PLACEMENT_DEPTH {
+            if visited.contains(&(cur_id, cur_pid)) {
+                return None;
+            }
+            visited.push((cur_id, cur_pid));
+
+            if let Some(parent) = self
+                .placements
+                .iter()
+                .find(|p| p.image_id == cur_id && p.placement_id == cur_pid)
+            {
+                if parent.parent_image_id == 0 {
+                    return Some((
+                        parent
+                            .line
+                            .0
+                            .saturating_add(display_offset as i32)
+                            .saturating_add(acc_v),
+                        (parent.column.0 as i32).saturating_add(acc_h),
+                    ));
+                }
+                acc_h = acc_h.saturating_add(parent.rel_h);
+                acc_v = acc_v.saturating_add(parent.rel_v);
+                cur_id = parent.parent_image_id;
+                cur_pid = parent.parent_placement_id;
+            } else {
+                // Virtual placement parent: anchor relative to the top-left visible placeholder tile.
+                let anchor = tiles
+                    .iter()
+                    .filter(|t| {
+                        t.image_id == cur_id && (cur_pid == 0 || t.placement_id == cur_pid)
+                    })
+                    .min_by_key(|t| (t.row, t.col))?;
+                let origin_line = (anchor.point.line as i32).saturating_sub(anchor.row as i32);
+                let origin_col =
+                    (anchor.point.column.0 as i32).saturating_sub(anchor.col as i32);
+                return Some((origin_line.saturating_add(acc_v), origin_col.saturating_add(acc_h)));
+            }
+        }
+        None
     }
 
     fn has_image_refs(&self, image_id: u32) -> bool {
@@ -635,6 +876,7 @@ impl GraphicsState {
 
     fn delete_placements_where<F: Fn(&ImagePlacement) -> bool>(&mut self, pred: F, keep_data: bool) {
         self.placements.retain(|p| !pred(p));
+        self.prune_orphaned_children();
         if !keep_data {
             self.free_unreferenced_images();
         }
@@ -666,6 +908,7 @@ impl GraphicsState {
             });
         }
         self.placements.push(placement);
+        self.resolve_relative_placements();
     }
 
     /// Assemble chunked uploads (`m=1`). Returns `Ok(Some(cmd))` when a command
@@ -740,7 +983,7 @@ impl GraphicsState {
                     let response = feature_query_response(&full_cmd);
                     return (Some(response), None);
                 }
-                match decode_payload(&full_cmd) {
+                match decode_payload(&full_cmd, self.palette.as_deref()) {
                     Ok(_) => {
                         let reply = (full_cmd.quiet == 0)
                             .then(|| format_response(full_cmd.id, full_cmd.image_number, "OK"));
@@ -787,10 +1030,16 @@ impl GraphicsState {
                             }
                         },
                         'i' | 'I' if full_cmd.id > 0 => {
-                            self.drop_placements(full_cmd.id, full_cmd.placement_id);
-                            self.remove_virtual_placements(full_cmd.id, full_cmd.placement_id);
+                            let mut cascaded =
+                                self.drop_placements(full_cmd.id, full_cmd.placement_id);
+                            cascaded.extend(
+                                self.remove_virtual_placements(full_cmd.id, full_cmd.placement_id),
+                            );
                             if !keep_data {
                                 self.free_image_if_unused(full_cmd.id);
+                                for cid in cascaded {
+                                    self.free_image_if_unused(cid);
+                                }
                             }
                         },
                         'n' | 'N' => {
@@ -806,12 +1055,15 @@ impl GraphicsState {
                                 .collect();
                             newest.sort_by_key(|&(_, version)| std::cmp::Reverse(version));
                             for (id, _) in newest.into_iter().take(count) {
-                                self.drop_placements(id, full_cmd.placement_id);
+                                let mut cascaded = self.drop_placements(id, full_cmd.placement_id);
                                 if full_cmd.placement_id == 0 {
-                                    self.remove_virtual_placements(id, 0);
+                                    cascaded.extend(self.remove_virtual_placements(id, 0));
                                 }
                                 if !keep_data {
                                     self.free_image_if_unused(id);
+                                    for cid in cascaded {
+                                        self.free_image_if_unused(cid);
+                                    }
                                 }
                             }
                         },
@@ -880,10 +1132,13 @@ impl GraphicsState {
                                 .filter(|&id| id >= lo && id <= hi)
                                 .collect();
                             for id in ids {
-                                self.drop_placements(id, 0);
-                                self.remove_virtual_placements(id, 0);
+                                let mut cascaded = self.drop_placements(id, 0);
+                                cascaded.extend(self.remove_virtual_placements(id, 0));
                                 if !keep_data {
                                     self.free_image_if_unused(id);
+                                    for cid in cascaded {
+                                        self.free_image_if_unused(cid);
+                                    }
                                 }
                             }
                         },
@@ -939,6 +1194,19 @@ impl GraphicsState {
             Action::Put => {
                 let id = full_cmd.id;
                 if let Some(image) = self.images.get(&id) {
+                    if full_cmd.parent_image_id > 0 {
+                        if let Err(err) = self.validate_relative_parent(
+                            id,
+                            full_cmd.placement_id,
+                            full_cmd.parent_image_id,
+                            full_cmd.parent_placement_id,
+                            full_cmd.unicode_placement,
+                        ) {
+                            let reply = (full_cmd.quiet < 2)
+                                .then(|| format_response(id, full_cmd.image_number, err));
+                            return (reply, None);
+                        }
+                    }
                     let src_w = if full_cmd.src_width > 0 {
                         full_cmd.src_width
                     } else {
@@ -977,6 +1245,10 @@ impl GraphicsState {
                             src_h: full_cmd.src_height,
                             cell_x_offset: full_cmd.cell_x_offset,
                             cell_y_offset: full_cmd.cell_y_offset,
+                            parent_image_id: full_cmd.parent_image_id,
+                            parent_placement_id: full_cmd.parent_placement_id,
+                            rel_h: full_cmd.rel_h,
+                            rel_v: full_cmd.rel_v,
                         });
                     }
                     let reply = if full_cmd.quiet == 0 {
@@ -984,7 +1256,10 @@ impl GraphicsState {
                     } else {
                         None
                     };
-                    let cursor_advance = (!full_cmd.cursor_movement && !full_cmd.unicode_placement).then_some((cols, lines, false));
+                    let cursor_advance = (!full_cmd.cursor_movement
+                        && !full_cmd.unicode_placement
+                        && full_cmd.parent_image_id == 0)
+                        .then_some((cols, lines, false));
                     (reply, cursor_advance)
                 } else {
                     let reply = if full_cmd.quiet < 2 {
@@ -996,134 +1271,17 @@ impl GraphicsState {
                 }
             },
             Action::Transmit | Action::TransmitAndDisplay => {
-                let decoded = decode_command_payload(&full_cmd);
+                let decoded = decode_command_payload_with_palette(
+                    &full_cmd,
+                    self.palette.as_deref(),
+                );
                 self.apply_decoded_command(full_cmd, decoded, cursor, cell_width, cell_height)
             },
             Action::Frame => {
-                let id = full_cmd.id;
-                let Some((img_w, img_h, base_frame)) = self.images.get(&id).map(|img| {
-                    let base = if full_cmd.columns > 0 {
-                        img.frame_index_by_number(u32::from(full_cmd.columns))
-                            .and_then(|idx| img.frame_pixels(idx))
-                            .map(<[u8]>::to_vec)
-                    } else {
-                        let bg = full_cmd.bg_color.to_be_bytes();
-                        let mut px = bg;
-                        premultiply_alpha(&mut px);
-                        let count = (img.width as usize).saturating_mul(img.height as usize);
-                        let mut buf = Vec::with_capacity(count.saturating_mul(4));
-                        for _ in 0..count {
-                            buf.extend_from_slice(&px);
-                        }
-                        Some(buf)
-                    };
-                    (img.width, img.height, base)
-                }) else {
-                    let reply = (full_cmd.quiet < 2)
-                        .then(|| format_response(id, full_cmd.image_number, "ENOENT"));
-                    return (reply, None);
-                };
-
-                let Some(mut canvas) = base_frame else {
-                    let reply = (full_cmd.quiet < 2)
-                        .then(|| format_response(id, full_cmd.image_number, "ENOENT"));
-                    return (reply, None);
-                };
-
-                if !full_cmd.payload.is_empty() {
-                    let DecodedImage { width: fw, height: fh, pixels: src } =
-                        match decode_command_payload(&full_cmd) {
-                            Ok(img) => img,
-                            Err(e) => {
-                                let reply = (full_cmd.quiet < 2).then(|| {
-                                    format_response(
-                                        id,
-                                        full_cmd.image_number,
-                                        &format!("EINVAL: {e}"),
-                                    )
-                                });
-                                return (reply, None);
-                            },
-                        };
-                    let overwrite = full_cmd.cell_x_offset == 1;
-                    blit_premultiplied(
-                        &mut canvas,
-                        img_w as usize,
-                        img_h as usize,
-                        &src,
-                        fw as usize,
-                        fh as usize,
-                        full_cmd.x_offset as usize,
-                        full_cmd.y_offset as usize,
-                        0,
-                        0,
-                        fw as usize,
-                        fh as usize,
-                        overwrite,
-                    );
-                }
-
-                let target_num = u32::from(full_cmd.lines);
-                let assigned_num = {
-                    let Some(img) = self.images.get_mut(&id) else {
-                        return (None, None);
-                    };
-                    let old_bytes = img.total_bytes();
-                    let assigned = if target_num == 1 {
-                        img.pixels = Arc::from(canvas);
-                        if full_cmd.z_index != 0 {
-                            img.root_gap_ms = full_cmd.z_index;
-                        }
-                        1
-                    } else if target_num > 1 {
-                        if let Some(existing) =
-                            img.frames.iter_mut().find(|f| f.number == target_num)
-                        {
-                            existing.pixels = Arc::from(canvas);
-                            if full_cmd.z_index != 0 {
-                                existing.gap_ms = full_cmd.z_index;
-                            }
-                        } else {
-                            img.frames.push(AnimationFrame {
-                                number: target_num,
-                                pixels: Arc::from(canvas),
-                                gap_ms: full_cmd.z_index,
-                            });
-                            img.next_frame_number = img.next_frame_number.max(target_num + 1);
-                        }
-                        target_num
-                    } else {
-                        let num = img.next_frame_number.max(2);
-                        img.next_frame_number = num + 1;
-                        img.frames.push(AnimationFrame {
-                            number: num,
-                            pixels: Arc::from(canvas),
-                            gap_ms: full_cmd.z_index,
-                        });
-                        num
-                    };
-                    let new_bytes = img.total_bytes();
-                    self.total_pixels_bytes = self
-                        .total_pixels_bytes
-                        .saturating_sub(old_bytes)
-                        .saturating_add(new_bytes);
-                    self.next_image_version = self.next_image_version.wrapping_add(1);
-                    img.version = self.next_image_version;
-                    assigned
-                };
-                self.evict_unreferenced_if_needed(id);
-
-                let reply = (full_cmd.quiet == 0).then(|| {
-                    if full_cmd.image_number > 0 {
-                        format!(
-                            "\x1b_Gi={id},I={},r={assigned_num};OK\x1b\\",
-                            full_cmd.image_number
-                        )
-                    } else {
-                        format!("\x1b_Gi={id},r={assigned_num};OK\x1b\\")
-                    }
+                let decoded = (!full_cmd.payload.is_empty()).then(|| {
+                    decode_command_payload_with_palette(&full_cmd, self.palette.as_deref())
                 });
-                (reply, None)
+                self.apply_decoded_frame(full_cmd, decoded)
             },
             Action::Animate => {
                 let id = full_cmd.id;
@@ -1231,7 +1389,7 @@ impl GraphicsState {
         }
     }
 
-    /// Apply a pre-decoded `Transmit` or `TransmitAndDisplay` command to terminal state.
+    /// Apply a pre-decoded `Transmit`, `TransmitAndDisplay`, or `Frame` command to terminal state.
     pub fn apply_decoded_command(
         &mut self,
         full_cmd: GraphicsCommand,
@@ -1241,6 +1399,9 @@ impl GraphicsState {
         cell_height: f32,
     ) -> (Option<String>, Option<(usize, usize, bool)>) {
         let action = full_cmd.action.unwrap_or(Action::Transmit);
+        if action == Action::Frame {
+            return self.apply_decoded_frame(full_cmd, Some(decoded));
+        }
         let DecodedImage { width, height, pixels } = match decoded {
             Ok(res) => res,
             Err(e) => {
@@ -1261,6 +1422,20 @@ impl GraphicsState {
         } else {
             full_cmd.id
         };
+
+        if action == Action::TransmitAndDisplay && full_cmd.parent_image_id > 0 {
+            if let Err(err) = self.validate_relative_parent(
+                image_id,
+                full_cmd.placement_id,
+                full_cmd.parent_image_id,
+                full_cmd.parent_placement_id,
+                full_cmd.unicode_placement,
+            ) {
+                let reply = (full_cmd.quiet < 2)
+                    .then(|| format_response(image_id, full_cmd.image_number, err));
+                return (reply, None);
+            }
+        }
 
         self.next_image_version = self.next_image_version.wrapping_add(1);
         let pixel_len = pixels.len();
@@ -1330,8 +1505,13 @@ impl GraphicsState {
                     src_h: full_cmd.src_height,
                     cell_x_offset: full_cmd.cell_x_offset,
                     cell_y_offset: full_cmd.cell_y_offset,
+                    parent_image_id: full_cmd.parent_image_id,
+                    parent_placement_id: full_cmd.parent_placement_id,
+                    rel_h: full_cmd.rel_h,
+                    rel_v: full_cmd.rel_v,
                 });
-                (!full_cmd.cursor_movement).then_some((cols, lines, false))
+                (!full_cmd.cursor_movement && full_cmd.parent_image_id == 0)
+                    .then_some((cols, lines, false))
             }
         } else {
             None
@@ -1345,12 +1525,140 @@ impl GraphicsState {
 
         (reply, cursor_advance)
     }
+
+    /// Apply a frame upload (`a=f`) whose optional payload has already been decoded.
+    fn apply_decoded_frame(
+        &mut self,
+        full_cmd: GraphicsCommand,
+        decoded: Option<Result<DecodedImage, &'static str>>,
+    ) -> (Option<String>, Option<(usize, usize, bool)>) {
+        let id = full_cmd.id;
+        let Some((img_w, img_h, base_frame)) = self.images.get(&id).map(|img| {
+            let base = if full_cmd.columns > 0 {
+                img.frame_index_by_number(u32::from(full_cmd.columns))
+                    .and_then(|idx| img.frame_pixels(idx))
+                    .map(<[u8]>::to_vec)
+            } else {
+                let bg = full_cmd.bg_color.to_be_bytes();
+                let mut px = bg;
+                premultiply_alpha(&mut px);
+                let count = (img.width as usize).saturating_mul(img.height as usize);
+                let mut buf = Vec::with_capacity(count.saturating_mul(4));
+                for _ in 0..count {
+                    buf.extend_from_slice(&px);
+                }
+                Some(buf)
+            };
+            (img.width, img.height, base)
+        }) else {
+            let reply = (full_cmd.quiet < 2)
+                .then(|| format_response(id, full_cmd.image_number, "ENOENT"));
+            return (reply, None);
+        };
+
+        let Some(mut canvas) = base_frame else {
+            let reply = (full_cmd.quiet < 2)
+                .then(|| format_response(id, full_cmd.image_number, "ENOENT"));
+            return (reply, None);
+        };
+
+        if let Some(decoded) = decoded {
+            let DecodedImage { width: fw, height: fh, pixels: src } = match decoded {
+                Ok(img) => img,
+                Err(e) => {
+                    let reply = (full_cmd.quiet < 2).then(|| {
+                        format_response(id, full_cmd.image_number, &format!("EINVAL: {e}"))
+                    });
+                    return (reply, None);
+                },
+            };
+            let overwrite = full_cmd.cell_x_offset == 1;
+            blit_premultiplied(
+                &mut canvas,
+                img_w as usize,
+                img_h as usize,
+                &src,
+                fw as usize,
+                fh as usize,
+                full_cmd.x_offset as usize,
+                full_cmd.y_offset as usize,
+                0,
+                0,
+                fw as usize,
+                fh as usize,
+                overwrite,
+            );
+        }
+
+        let target_num = u32::from(full_cmd.lines);
+        let assigned_num = {
+            let Some(img) = self.images.get_mut(&id) else {
+                return (None, None);
+            };
+            let old_bytes = img.total_bytes();
+            let assigned = if target_num == 1 {
+                img.pixels = Arc::from(canvas);
+                if full_cmd.z_index != 0 {
+                    img.root_gap_ms = full_cmd.z_index;
+                }
+                1
+            } else if target_num > 1 {
+                if let Some(existing) = img.frames.iter_mut().find(|f| f.number == target_num) {
+                    existing.pixels = Arc::from(canvas);
+                    if full_cmd.z_index != 0 {
+                        existing.gap_ms = full_cmd.z_index;
+                    }
+                } else {
+                    img.frames.push(AnimationFrame {
+                        number: target_num,
+                        pixels: Arc::from(canvas),
+                        gap_ms: full_cmd.z_index,
+                    });
+                    img.next_frame_number = img.next_frame_number.max(target_num + 1);
+                }
+                target_num
+            } else {
+                let num = img.next_frame_number.max(2);
+                img.next_frame_number = num + 1;
+                img.frames.push(AnimationFrame {
+                    number: num,
+                    pixels: Arc::from(canvas),
+                    gap_ms: full_cmd.z_index,
+                });
+                num
+            };
+            let new_bytes = img.total_bytes();
+            self.total_pixels_bytes = self
+                .total_pixels_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            self.next_image_version = self.next_image_version.wrapping_add(1);
+            img.version = self.next_image_version;
+            assigned
+        };
+        self.evict_unreferenced_if_needed(id);
+
+        let reply = (full_cmd.quiet == 0).then(|| {
+            if full_cmd.image_number > 0 {
+                format!(
+                    "\x1b_Gi={id},I={},r={assigned_num};OK\x1b\\",
+                    full_cmd.image_number
+                )
+            } else {
+                format!("\x1b_Gi={id},r={assigned_num};OK\x1b\\")
+            }
+        });
+        (reply, None)
+    }
 }
 
 /// Whether a completed graphics command should be decoded on a background worker thread.
 pub fn should_decode_async(cmd: &GraphicsCommand) -> bool {
     let action = cmd.action.unwrap_or(Action::Transmit);
-    if !matches!(action, Action::Transmit | Action::TransmitAndDisplay) {
+    if !matches!(action, Action::Transmit | Action::TransmitAndDisplay | Action::Frame) {
+        return false;
+    }
+    if cmd.payload.is_empty() {
         return false;
     }
     cmd.format == Some(Format::Png)
@@ -1361,7 +1669,15 @@ pub fn should_decode_async(cmd: &GraphicsCommand) -> bool {
 
 /// Decode and premultiply a `GraphicsCommand` payload without touching terminal state.
 pub fn decode_command_payload(cmd: &GraphicsCommand) -> Result<DecodedImage, &'static str> {
-    let (width, height, mut pixels) = decode_payload(cmd)?;
+    decode_command_payload_with_palette(cmd, None)
+}
+
+/// Decode and premultiply a `GraphicsCommand` payload using an optional active theme palette.
+pub fn decode_command_payload_with_palette(
+    cmd: &GraphicsCommand,
+    palette: Option<&GraphicsPalette>,
+) -> Result<DecodedImage, &'static str> {
+    let (width, height, mut pixels) = decode_payload(cmd, palette)?;
     premultiply_alpha(&mut pixels);
     Ok(DecodedImage { width, height, pixels })
 }
@@ -1431,7 +1747,7 @@ fn feature_query_response(cmd: &GraphicsCommand) -> String {
                     | "F"
             ),
             "p" | "s" | "v" | "w" | "h" | "x" | "y" | "X" | "Y" | "c" | "r" | "z" | "S" | "O"
-            | "m" | "q" => true,
+            | "m" | "q" | "P" | "Q" | "H" | "V" => true,
             _ => false,
         };
         if supported {
@@ -1487,7 +1803,10 @@ fn decode_base64(payload: &[u8]) -> Result<Vec<u8>, &'static str> {
     }
 }
 
-fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static str> {
+fn decode_payload(
+    cmd: &GraphicsCommand,
+    palette: Option<&GraphicsPalette>,
+) -> Result<(u32, u32, Vec<u8>), &'static str> {
     let medium = cmd.medium.unwrap_or(Medium::Direct);
     let raw_bytes = match medium {
         Medium::Direct => decode_base64(&cmd.payload)?,
@@ -1611,7 +1930,7 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
             if raw_bytes.len() < pixels {
                 return Err("Indexed payload truncated");
             }
-            Ok((w, h, expand_indexed_to_rgba(&raw_bytes[..pixels], false)))
+            Ok((w, h, expand_indexed_to_rgba(&raw_bytes[..pixels], false, palette)))
         },
         Format::IndexedAlpha => {
             let w = cmd.width;
@@ -1624,7 +1943,7 @@ fn decode_payload(cmd: &GraphicsCommand) -> Result<(u32, u32, Vec<u8>), &'static
             if raw_bytes.len() < expected_len {
                 return Err("Indexed-alpha payload truncated");
             }
-            Ok((w, h, expand_indexed_to_rgba(&raw_bytes[..expected_len], true)))
+            Ok((w, h, expand_indexed_to_rgba(&raw_bytes[..expected_len], true, palette)))
         },
     }
 }
@@ -1786,18 +2105,26 @@ fn palette_rgb(index: u8) -> [u8; 3] {
     }
 }
 
-fn expand_indexed_to_rgba(data: &[u8], has_alpha: bool) -> Vec<u8> {
+fn expand_indexed_to_rgba(
+    data: &[u8],
+    has_alpha: bool,
+    palette: Option<&GraphicsPalette>,
+) -> Vec<u8> {
+    let lookup = |idx: u8| match palette {
+        Some(p) => p[idx as usize],
+        None => palette_rgb(idx),
+    };
     if has_alpha {
         let mut out = Vec::with_capacity(data.len() * 2);
         for px in data.chunks_exact(2) {
-            let [r, g, b] = palette_rgb(px[0]);
+            let [r, g, b] = lookup(px[0]);
             out.extend_from_slice(&[r, g, b, px[1]]);
         }
         out
     } else {
         let mut out = Vec::with_capacity(data.len() * 4);
         for &idx in data {
-            let [r, g, b] = palette_rgb(idx);
+            let [r, g, b] = lookup(idx);
             out.extend_from_slice(&[r, g, b, 255]);
         }
         out
@@ -2340,6 +2667,10 @@ mod tests {
             src_h: 0,
             cell_x_offset: 0,
             cell_y_offset: 0,
+            parent_image_id: 0,
+            parent_placement_id: 0,
+            rel_h: 0,
+            rel_v: 0,
         };
         assert!(placement_visible(&p, 0, 24), "partially visible above viewport");
         p.line = Line(-5);
@@ -2499,7 +2830,7 @@ mod tests {
         let payload = Base64.encode(path.to_str().unwrap().as_bytes());
         let raw_cmd = format!("a=t,t=f,f=100,i=1;{payload}");
         let cmd = GraphicsCommand::parse(raw_cmd.as_bytes()).unwrap();
-        let res = decode_payload(&cmd);
+        let res = decode_payload(&cmd, None);
         let _ = std::fs::remove_file(&path);
 
         assert!(res.is_err(), "FIFO file medium must fail immediately without blocking");
@@ -2571,7 +2902,7 @@ mod tests {
         let payload = Base64.encode(path.to_str().unwrap().as_bytes());
         let raw = format!("a=t,t=f,f=32,s=1,v=1,O=3,S=4,i=1;{payload}");
         let cmd = GraphicsCommand::parse(raw.as_bytes()).unwrap();
-        let res = decode_payload(&cmd);
+        let res = decode_payload(&cmd, None);
         let _ = std::fs::remove_file(&path);
 
         let (w, h, pixels) = res.expect("file offset/size read must succeed");
@@ -2611,7 +2942,7 @@ mod tests {
         assert!(rep.unwrap().starts_with("\x1b_Gi=11;EINVAL:"));
 
         // Feature query echoes only supported keys.
-        let feat_q = GraphicsCommand::parse(b"a=q,i=12,e=T,U=1,o=z,f=100,t=s,P=9").unwrap();
+        let feat_q = GraphicsCommand::parse(b"a=q,i=12,e=T,U=1,o=z,f=100,t=s,Z=9").unwrap();
         let (rep, _) = state.process_command(feat_q, Point::default(), 10.0, 20.0);
         let rep = rep.unwrap();
         assert_eq!(rep, "\x1b_Gi=12,e=T,U=1,o=z,f=100,t=s;OK\x1b\\");
@@ -2704,5 +3035,166 @@ mod tests {
         assert_eq!(state.images().get(&1).unwrap().frame_count(), 1);
         assert_eq!(state.images().get(&1).unwrap().current_frame_idx, 0);
         assert!(!state.has_running_animations());
+    }
+
+    #[test]
+    fn test_indexed_formats_use_active_theme_palette() {
+        let mut palette = default_graphics_palette();
+        palette[1] = [0xaa, 0x22, 0x33]; // custom theme red
+        palette[248] = [0x1e, 0x1e, 0x2e]; // custom theme bg (e.g., Catppuccin)
+        palette[249] = [0xcd, 0xd6, 0xf4]; // custom theme fg
+
+        let mut state = GraphicsState::new();
+        state.set_palette(Arc::new(palette));
+
+        let payload = Base64.encode([1u8, 248, 249]);
+        let cmd =
+            GraphicsCommand::parse(format!("a=t,i=1,f=8,s=3,v=1,q=2;{payload}").as_bytes()).unwrap();
+        state.process_command(cmd, Point::default(), 10.0, 20.0);
+        assert_eq!(
+            state.images().get(&1).unwrap().pixels.as_ref(),
+            &[
+                0xaa, 0x22, 0x33, 255, // index 1
+                0x1e, 0x1e, 0x2e, 255, // index 248 (bg)
+                0xcd, 0xd6, 0xf4, 255, // index 249 (fg)
+            ]
+        );
+
+        // Verify decode_command_payload_with_palette uses passed palette for f=16 too.
+        let p16 = Base64.encode([248u8, 255]);
+        let c16 =
+            GraphicsCommand::parse(format!("a=f,i=1,f=16,s=1,v=1,q=0;{p16}").as_bytes()).unwrap();
+        assert!(!should_decode_async(&c16), "tiny raw frame stays sync");
+        let decoded = decode_command_payload_with_palette(&c16, Some(&palette)).unwrap();
+        assert_eq!(decoded.pixels, vec![0x1e, 0x1e, 0x2e, 255]);
+    }
+
+    #[test]
+    fn test_async_frame_decode_eligibility_and_apply() {
+        let mut state = GraphicsState::new();
+        let root = GraphicsCommand::parse(b"a=t,i=1,f=32,s=1,v=1,q=2;/wAA/w==").unwrap();
+        state.process_command(root, Point::default(), 10.0, 20.0);
+
+        // Empty payload a=f must stay synchronous.
+        let empty_f = GraphicsCommand::parse(b"a=f,i=1,c=1,z=30,q=0").unwrap();
+        assert!(!should_decode_async(&empty_f));
+
+        // Zlib-compressed or PNG a=f must be eligible for off-thread decoding.
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&[0, 255, 0, 255], 6);
+        let payload = Base64.encode(&compressed);
+        let async_f =
+            GraphicsCommand::parse(format!("a=f,i=1,f=32,s=1,v=1,o=z,z=50,X=1,q=0;{payload}").as_bytes())
+                .unwrap();
+        assert!(should_decode_async(&async_f));
+
+        // Apply pre-decoded result via apply_decoded_command (the exact async completion path).
+        let decoded = decode_command_payload(&async_f);
+        let (reply, advance) =
+            state.apply_decoded_command(async_f, decoded, Point::default(), 10.0, 20.0);
+        assert_eq!(reply.as_deref(), Some("\x1b_Gi=1,r=2;OK\x1b\\"));
+        assert!(advance.is_none());
+        assert_eq!(state.images().get(&1).unwrap().frame_count(), 2);
+        assert_eq!(state.images().get(&1).unwrap().frames[0].pixels.as_ref(), &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn test_relative_placements_chain_scroll_delete_and_errors() {
+        let mut state = GraphicsState::new();
+        for id in 1..=12u32 {
+            let tx =
+                GraphicsCommand::parse(format!("a=t,i={id},f=32,s=1,v=1,q=2;/wAA/w==").as_bytes())
+                    .unwrap();
+            state.process_command(tx, Point::default(), 10.0, 20.0);
+        }
+
+        // Feature query echoes P, Q, H, V.
+        let fq = GraphicsCommand::parse(b"a=q,i=1,e=p,P=1,Q=1,H=2,V=-1").unwrap();
+        let (rep, _) = state.process_command(fq, Point::default(), 10.0, 20.0);
+        assert_eq!(rep.as_deref(), Some("\x1b_Gi=1,e=p,P=1,Q=1,H=2,V=-1;OK\x1b\\"));
+
+        // Missing parent -> ENOPARENT.
+        let missing = GraphicsCommand::parse(b"a=p,i=2,p=1,P=99,Q=1,H=1,V=1,q=0").unwrap();
+        let (rep, _) = state.process_command(missing, Point::default(), 10.0, 20.0);
+        assert_eq!(rep.as_deref(), Some("\x1b_Gi=2;ENOPARENT\x1b\\"));
+
+        // Root parent at (5, 10).
+        let root = GraphicsCommand::parse(b"a=p,i=1,p=1,c=2,r=2,q=2").unwrap();
+        state.process_command(root, Point::new(Line(5), Column(10)), 10.0, 20.0);
+
+        // Self-cycle -> ECYCLE.
+        let self_cyc = GraphicsCommand::parse(b"a=p,i=1,p=1,P=1,Q=1,q=0").unwrap();
+        let (rep, _) = state.process_command(self_cyc, Point::default(), 10.0, 20.0);
+        assert_eq!(rep.as_deref(), Some("\x1b_Gi=1;ECYCLE\x1b\\"));
+
+        // Child of (1, 1) offset by H=-3, V=4 -> (9, 7); must not advance cursor.
+        let child = GraphicsCommand::parse(b"a=p,i=2,p=1,P=1,Q=1,H=-3,V=4,c=1,r=1,q=0").unwrap();
+        let (rep, advance) = state.process_command(child, Point::new(Line(0), Column(0)), 10.0, 20.0);
+        assert_eq!(rep.as_deref(), Some("\x1b_Gi=2;OK\x1b\\"));
+        assert!(advance.is_none());
+        let child_p = state.placements().iter().find(|p| p.image_id == 2).unwrap();
+        assert_eq!((child_p.line, child_p.column), (Line(9), Column(7)));
+
+        // Grandchild of (2, 1) offset by H=2, V=-1 -> (8, 9).
+        let grand = GraphicsCommand::parse(b"a=p,i=3,p=1,P=2,Q=1,H=2,V=-1,c=1,r=1,q=2").unwrap();
+        state.process_command(grand, Point::default(), 10.0, 20.0);
+        let grand_p = state.placements().iter().find(|p| p.image_id == 3).unwrap();
+        assert_eq!((grand_p.line, grand_p.column), (Line(8), Column(9)));
+
+        // Cycle through existing chain (1,1) -> (3,1) -> (2,1) -> (1,1) -> ECYCLE.
+        let cyc = GraphicsCommand::parse(b"a=p,i=1,p=1,P=3,Q=1,q=0").unwrap();
+        let (rep, _) = state.process_command(cyc, Point::default(), 10.0, 20.0);
+        assert_eq!(rep.as_deref(), Some("\x1b_Gi=1;ECYCLE\x1b\\"));
+
+        // Scroll region containing root (lines 0..8) moves root and BOTH descendants even
+        // though descendants sit below line 8.
+        state.scroll_up(Line(0), Line(8), 2, false);
+        assert_eq!(state.placements().iter().find(|p| p.image_id == 1).unwrap().line, Line(3));
+        assert_eq!(state.placements().iter().find(|p| p.image_id == 2).unwrap().line, Line(7));
+        assert_eq!(state.placements().iter().find(|p| p.image_id == 3).unwrap().line, Line(6));
+
+        // Exceeding MAX_RELATIVE_PLACEMENT_DEPTH returns ETOODEEP.
+        let mut prev_id = 3u32;
+        for next_id in 4..=9u32 {
+            let link = GraphicsCommand::parse(
+                format!("a=p,i={next_id},p=1,P={prev_id},Q=1,H=0,V=0,c=1,r=1,q=0").as_bytes(),
+            )
+            .unwrap();
+            let (rep, _) = state.process_command(link, Point::default(), 10.0, 20.0);
+            assert_eq!(rep.as_deref(), Some(format!("\x1b_Gi={next_id};OK\x1b\\").as_str()));
+            prev_id = next_id;
+        }
+        // Depth 9 (root 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 -> 9 -> 10) must fail with ETOODEEP.
+        let too_deep = GraphicsCommand::parse(b"a=p,i=10,p=1,P=9,Q=1,c=1,r=1,q=0").unwrap();
+        let (rep, _) = state.process_command(too_deep, Point::default(), 10.0, 20.0);
+        assert_eq!(rep.as_deref(), Some("\x1b_Gi=10;ETOODEEP\x1b\\"));
+
+        // Deleting root placement cascades to all descendants and frees images when uppercase.
+        let del = GraphicsCommand::parse(b"a=d,d=I,i=1,p=1,q=2").unwrap();
+        state.process_command(del, Point::default(), 10.0, 20.0);
+        assert!(state.placements().is_empty());
+        assert!(!state.images().contains_key(&1));
+        assert!(!state.images().contains_key(&2));
+        assert!(!state.images().contains_key(&3));
+
+        // Relative placement anchored to a virtual placement resolves against PlaceholderTile.
+        let vp = GraphicsCommand::parse(b"a=p,i=11,p=5,c=2,r=2,U=1,q=2").unwrap();
+        state.process_command(vp, Point::default(), 10.0, 20.0);
+        let rel_v = GraphicsCommand::parse(b"a=p,i=12,p=1,P=11,Q=5,H=3,V=-2,c=1,r=1,q=2").unwrap();
+        state.process_command(rel_v, Point::default(), 10.0, 20.0);
+        let tile = PlaceholderTile {
+            point: Point::new(6, Column(8)),
+            image_id: 11,
+            placement_id: 5,
+            row: 1,
+            col: 1,
+        };
+        let p12 = state.placements().iter().find(|p| p.image_id == 12).unwrap();
+        // Virtual origin is (6-1, 8-1) = (5, 7); + (V=-2, H=3) = (3, 10).
+        assert_eq!(state.placement_viewport_origin(p12, 0, &[tile]), Some((3, 10)));
+
+        // Deleting virtual parent cascades to its relative child.
+        let del_v = GraphicsCommand::parse(b"a=d,d=I,i=11,p=5,q=2").unwrap();
+        state.process_command(del_v, Point::default(), 10.0, 20.0);
+        assert!(state.placements().is_empty());
     }
 }

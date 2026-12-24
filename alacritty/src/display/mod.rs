@@ -980,6 +980,26 @@ impl Display {
         }
 
         self.renderer.prepare_images(&size_info, &graphics, display_offset, &placeholder_tiles);
+        for placement in graphics.placements() {
+            if placement.parent_image_id == 0 {
+                continue;
+            }
+            if let Some((viewport_line, viewport_col)) =
+                graphics.placement_viewport_origin(placement, display_offset, &placeholder_tiles)
+            {
+                let x = size_info.padding_x() + viewport_col as f32 * size_info.cell_width();
+                let y = size_info.padding_y() + viewport_line as f32 * size_info.cell_height();
+                let w = placement.columns as f32 * size_info.cell_width();
+                let h = placement.lines as f32 * size_info.cell_height();
+                self.damage_tracker.frame().add_viewport_rect(
+                    &size_info,
+                    x as i32,
+                    y as i32,
+                    w as i32,
+                    h as i32,
+                );
+            }
+        }
         self.renderer.draw_images(
             &size_info,
             &graphics,

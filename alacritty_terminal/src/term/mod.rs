@@ -14,7 +14,9 @@ use log::{debug, trace};
 use unicode_width::UnicodeWidthChar;
 
 use crate::event::{Event, EventListener};
-use crate::graphics::{DecodedImage, GraphicsCommand, GraphicsState};
+use crate::graphics::{
+    DecodedImage, GraphicsCommand, GraphicsPalette, GraphicsState, default_graphics_palette,
+};
 use crate::grid::{Dimensions, Grid, GridIterator, Scroll};
 use crate::index::{self, Boundary, Column, Direction, Line, Point, Side};
 use crate::selection::{Selection, SelectionRange, SelectionType};
@@ -332,6 +334,9 @@ pub struct Term<T> {
     /// Kitty graphics protocol state for the inactive screen buffer.
     inactive_graphics: Arc<GraphicsState>,
 
+    /// Base theme palette from UI config for Kitty graphics `f=8`/`f=16`.
+    theme_palette: Option<Arc<GraphicsPalette>>,
+
     /// Pixel dimensions of a cell for graphics scaling.
     pub cell_width: f32,
     pub cell_height: f32,
@@ -451,8 +456,47 @@ impl<T> Term<T> {
     }
 
     #[inline]
-    pub(crate) fn graphics_context(&self) -> (Point, f32, f32, u64) {
-        (self.grid.cursor.point, self.cell_width, self.cell_height, self.graphics.generation())
+    pub fn set_graphics_palette(&mut self, palette: GraphicsPalette) {
+        let palette = Arc::new(palette);
+        self.theme_palette = Some(Arc::clone(&palette));
+        Arc::make_mut(&mut self.graphics).set_palette(Arc::clone(&palette));
+        Arc::make_mut(&mut self.inactive_graphics).set_palette(palette);
+    }
+
+    /// Resolve the active palette for `f=8`/`f=16` by overlaying dynamic OSC color overrides
+    /// onto the configured terminal theme palette.
+    pub fn graphics_palette(&self) -> Arc<GraphicsPalette> {
+        let mut palette = self
+            .theme_palette
+            .as_deref()
+            .copied()
+            .unwrap_or_else(default_graphics_palette);
+        for (idx, slot) in palette.iter_mut().enumerate() {
+            if let Some(rgb) = self.colors[idx] {
+                *slot = [rgb.r, rgb.g, rgb.b];
+            }
+        }
+        if let Some(bg) = self.colors[NamedColor::Background] {
+            palette[248] = [bg.r, bg.g, bg.b];
+        }
+        if let Some(fg) = self.colors[NamedColor::Foreground] {
+            palette[249] = [fg.r, fg.g, fg.b];
+        }
+        if let Some(cursor) = self.colors[NamedColor::Cursor] {
+            palette[252] = [cursor.r, cursor.g, cursor.b];
+        }
+        Arc::new(palette)
+    }
+
+    #[inline]
+    pub(crate) fn graphics_context(&self) -> (Point, f32, f32, u64, Arc<GraphicsPalette>) {
+        (
+            self.grid.cursor.point,
+            self.cell_width,
+            self.cell_height,
+            self.graphics.generation(),
+            self.graphics_palette(),
+        )
     }
 
     #[inline]
@@ -463,8 +507,11 @@ impl<T> Term<T> {
         let cursor = self.grid.cursor.point;
         let display_offset = self.grid.display_offset();
         let screen_lines = self.screen_lines();
-        Arc::make_mut(&mut self.graphics).set_viewport(display_offset, screen_lines);
-        let (reply, advance) = Arc::make_mut(&mut self.graphics).process_assembled_command(
+        let palette = self.graphics_palette();
+        let graphics = Arc::make_mut(&mut self.graphics);
+        graphics.set_viewport(display_offset, screen_lines);
+        graphics.set_palette(palette);
+        let (reply, advance) = graphics.process_assembled_command(
             cmd,
             cursor,
             self.cell_width,
@@ -586,6 +633,7 @@ impl<T> Term<T> {
                 graphics.set_memory_limit(config.graphics_memory_limit);
                 Arc::new(graphics)
             },
+            theme_palette: None,
             cell_width: 10.0,
             cell_height: 20.0,
             config,
@@ -3511,5 +3559,28 @@ mod tests {
         term.set_options(Config { graphics_memory_limit: updated_limit, ..Config::default() });
         assert_eq!(term.graphics.memory_limit(), updated_limit);
         assert_eq!(term.inactive_graphics.memory_limit(), updated_limit);
+    }
+
+    #[test]
+    fn graphics_palette_overlays_osc_overrides_on_theme() {
+        let size = TermSize::new(10, 5);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+
+        let mut theme = default_graphics_palette();
+        theme[1] = [10, 20, 30];
+        theme[248] = [40, 50, 60];
+        term.set_graphics_palette(theme);
+
+        // Before OSC override, theme palette applies.
+        let p = term.graphics_palette();
+        assert_eq!(p[1], [10, 20, 30]);
+        assert_eq!(p[248], [40, 50, 60]);
+
+        // Dynamic OSC color override takes precedence over base theme palette.
+        term.set_color(1, Rgb { r: 200, g: 100, b: 50 });
+        term.set_color(NamedColor::Background as usize, Rgb { r: 1, g: 2, b: 3 });
+        let p = term.graphics_palette();
+        assert_eq!(p[1], [200, 100, 50]);
+        assert_eq!(p[248], [1, 2, 3]);
     }
 }

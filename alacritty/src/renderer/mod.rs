@@ -12,7 +12,7 @@ use glutin::display::{GetGlDisplay, GlDisplay};
 use log::{LevelFilter, debug, info};
 use unicode_width::UnicodeWidthChar;
 
-use alacritty_terminal::graphics::{GraphicsState, PlaceholderTile, placement_visible};
+use alacritty_terminal::graphics::{GraphicsState, PlaceholderTile};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::Point;
 use alacritty_terminal::term::cell::Flags;
@@ -683,8 +683,18 @@ impl ImageRenderer {
             // and evict textures that are no longer visible to keep VRAM bounded.
             self.needed_images.clear();
             for placement in graphics.placements() {
-                if placement_visible(placement, display_offset, size_info.screen_lines()) {
-                    self.needed_images.insert(placement.image_id);
+                if let Some((vp_line, vp_col)) =
+                    graphics.placement_viewport_origin(placement, display_offset, tiles)
+                {
+                    let bottom = vp_line as i64 + placement.lines as i64;
+                    let right = vp_col as i64 + placement.columns as i64;
+                    if vp_line < size_info.screen_lines() as i32
+                        && bottom > 0
+                        && vp_col < size_info.columns() as i32
+                        && right > 0
+                    {
+                        self.needed_images.insert(placement.image_id);
+                    }
                 }
             }
             for tile in tiles {
@@ -826,13 +836,23 @@ impl ImageRenderer {
                 let Some(entry) = self.textures.get(&placement.image_id) else { continue };
                 let Some(img) = graphics.images().get(&placement.image_id) else { continue };
 
-                if !placement_visible(placement, display_offset, size_info.screen_lines()) {
+                let Some((viewport_line, viewport_col)) =
+                    graphics.placement_viewport_origin(placement, display_offset, tiles)
+                else {
+                    continue;
+                };
+                let bottom = viewport_line as i64 + placement.lines as i64;
+                let right = viewport_col as i64 + placement.columns as i64;
+                if viewport_line >= size_info.screen_lines() as i32
+                    || bottom <= 0
+                    || viewport_col >= size_info.columns() as i32
+                    || right <= 0
+                {
                     continue;
                 }
-                let viewport_line = placement.line.0 + display_offset as i32;
 
                 let x = size_info.padding_x()
-                    + placement.column.0 as f32 * size_info.cell_width()
+                    + viewport_col as f32 * size_info.cell_width()
                     + f32::from(placement.cell_x_offset);
                 let y = size_info.padding_y()
                     + viewport_line as f32 * size_info.cell_height()
