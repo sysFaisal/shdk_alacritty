@@ -504,19 +504,39 @@ impl<T> Term<T> {
     where
         T: EventListener,
     {
-        let cursor = self.grid.cursor.point;
+        let (cursor, cell_width, cell_height, generation, palette) = self.graphics_context();
+        self.handle_assembled_kitty_graphics_at(
+            cmd,
+            cursor,
+            cell_width,
+            cell_height,
+            generation,
+            palette,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn handle_assembled_kitty_graphics_at(
+        &mut self,
+        cmd: GraphicsCommand,
+        cursor: Point,
+        cell_width: f32,
+        cell_height: f32,
+        generation: u64,
+        palette: Arc<GraphicsPalette>,
+    ) where
+        T: EventListener,
+    {
+        if self.graphics.generation() != generation {
+            return;
+        }
         let display_offset = self.grid.display_offset();
         let screen_lines = self.screen_lines();
-        let palette = self.graphics_palette();
         let graphics = Arc::make_mut(&mut self.graphics);
         graphics.set_viewport(display_offset, screen_lines);
         graphics.set_palette(palette);
-        let (reply, advance) = graphics.process_assembled_command(
-            cmd,
-            cursor,
-            self.cell_width,
-            self.cell_height,
-        );
+        let (reply, advance) =
+            graphics.process_assembled_command(cmd, cursor, cell_width, cell_height);
         self.finish_kitty_graphics(cursor, reply, advance);
     }
 
@@ -3582,5 +3602,24 @@ mod tests {
         let p = term.graphics_palette();
         assert_eq!(p[1], [200, 100, 50]);
         assert_eq!(p[248], [1, 2, 3]);
+    }
+
+    #[test]
+    fn queued_sync_graphics_preserves_snapshot_cursor_position() {
+        let size = TermSize::new(40, 20);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+
+        // Snapshot context when cursor is at (2, 4), then move cursor elsewhere before draining.
+        term.goto(2, 4);
+        let (snap_cursor, cw, ch, generation, palette) = term.graphics_context();
+        term.goto(15, 30);
+
+        let cmd =
+            GraphicsCommand::parse(b"a=T,i=1,f=32,s=1,v=1,c=4,r=2,C=1,q=2;/wAA/w==").unwrap();
+        term.handle_assembled_kitty_graphics_at(cmd, snap_cursor, cw, ch, generation, palette);
+
+        assert_eq!(term.graphics.placements().len(), 1);
+        assert_eq!(term.graphics.placements()[0].line, Line(2));
+        assert_eq!(term.graphics.placements()[0].column, Column(4));
     }
 }

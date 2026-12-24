@@ -198,7 +198,16 @@ where
                                 },
                             );
                         } else if self.graphics_decoder.has_in_flight() {
-                            self.graphics_decoder.queue_sync(cmd);
+                            let (cursor, cell_width, cell_height, generation, palette) =
+                                terminal.graphics_context();
+                            self.graphics_decoder.queue_sync(GraphicsDecodeJob {
+                                cmd,
+                                cursor,
+                                cell_width,
+                                cell_height,
+                                generation,
+                                palette,
+                            });
                         } else {
                             terminal.handle_assembled_kitty_graphics(cmd);
                         }
@@ -539,7 +548,7 @@ struct GraphicsDecodeResult {
 
 enum PendingGraphicsOp {
     InFlightDecode,
-    Sync(GraphicsCommand),
+    Sync(GraphicsDecodeJob),
 }
 
 /// Single-thread FIFO background decoder for heavy Kitty graphics payloads.
@@ -561,8 +570,8 @@ impl GraphicsDecoder {
         !self.pending.is_empty()
     }
 
-    fn queue_sync(&mut self, cmd: GraphicsCommand) {
-        self.pending.push_back(PendingGraphicsOp::Sync(cmd));
+    fn queue_sync(&mut self, job: GraphicsDecodeJob) {
+        self.pending.push_back(PendingGraphicsOp::Sync(job));
     }
 
     fn submit(&mut self, poll: &Arc<Poller>, job: GraphicsDecodeJob) {
@@ -609,10 +618,17 @@ impl GraphicsDecoder {
         while let Some(front) = self.pending.front() {
             match front {
                 PendingGraphicsOp::Sync(_) => {
-                    let Some(PendingGraphicsOp::Sync(cmd)) = self.pending.pop_front() else {
+                    let Some(PendingGraphicsOp::Sync(job)) = self.pending.pop_front() else {
                         break;
                     };
-                    terminal.handle_assembled_kitty_graphics(cmd);
+                    terminal.handle_assembled_kitty_graphics_at(
+                        job.cmd,
+                        job.cursor,
+                        job.cell_width,
+                        job.cell_height,
+                        job.generation,
+                        job.palette,
+                    );
                     applied = true;
                 },
                 PendingGraphicsOp::InFlightDecode => {
