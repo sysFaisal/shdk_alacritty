@@ -2290,9 +2290,12 @@ fn decode_png(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), &'static str> {
 pub enum GraphicsStreamItem<'a> {
     Text(&'a [u8]),
     Graphics(Vec<u8>),
+    Osc9(Vec<u8>),
+    Osc99(Vec<u8>),
 }
 
-/// Stream interceptor that extracts `\x1b_G ... (\x1b\ | \x07)` from incoming PTY bytes.
+/// Stream interceptor that extracts `\x1b_G ... (\x1b\ | \x07)` and
+/// desktop notification sequences (`OSC 9;` / `OSC 99;`) from incoming PTY bytes.
 #[derive(Default)]
 pub struct GraphicsStreamParser {
     state: StreamState,
@@ -2307,6 +2310,13 @@ enum StreamState {
     ApcStart,
     KittyGraphics,
     KittyGraphicsEsc,
+    OscStart,
+    Osc9,
+    Osc99,
+    Osc9Body,
+    Osc9BodyEsc,
+    Osc99Body,
+    Osc99BodyEsc,
 }
 
 impl GraphicsStreamParser {
@@ -2336,6 +2346,8 @@ impl GraphicsStreamParser {
                 StreamState::Esc => {
                     if b == b'_' {
                         self.state = StreamState::ApcStart;
+                    } else if b == b']' {
+                        self.state = StreamState::OscStart;
                     } else {
                         callback(GraphicsStreamItem::Text(&[0x1b]));
                         normal_start = i;
@@ -2352,6 +2364,88 @@ impl GraphicsStreamParser {
                         normal_start = i;
                         self.state = StreamState::Ground;
                         continue;
+                    }
+                },
+                StreamState::OscStart => {
+                    if b == b'9' {
+                        self.state = StreamState::Osc9;
+                    } else {
+                        callback(GraphicsStreamItem::Text(&[0x1b, b']']));
+                        normal_start = i;
+                        self.state = StreamState::Ground;
+                        continue;
+                    }
+                },
+                StreamState::Osc9 => {
+                    if b == b';' {
+                        self.state = StreamState::Osc9Body;
+                        self.buffer.clear();
+                    } else if b == b'9' {
+                        self.state = StreamState::Osc99;
+                    } else {
+                        callback(GraphicsStreamItem::Text(&[0x1b, b']', b'9']));
+                        normal_start = i;
+                        self.state = StreamState::Ground;
+                        continue;
+                    }
+                },
+                StreamState::Osc99 => {
+                    if b == b';' {
+                        self.state = StreamState::Osc99Body;
+                        self.buffer.clear();
+                    } else {
+                        callback(GraphicsStreamItem::Text(&[0x1b, b']', b'9', b'9']));
+                        normal_start = i;
+                        self.state = StreamState::Ground;
+                        continue;
+                    }
+                },
+                StreamState::Osc9Body | StreamState::Osc99Body => {
+                    let is_osc99 = self.state == StreamState::Osc99Body;
+                    if self.buffer.len()
+                        >= crate::notifications::MAX_NOTIFICATION_PAYLOAD_SIZE
+                    {
+                        self.buffer.clear();
+                        self.state = StreamState::Ground;
+                        normal_start = i + 1;
+                    } else if b == 0x07 {
+                        let payload = std::mem::take(&mut self.buffer);
+                        callback(if is_osc99 {
+                            GraphicsStreamItem::Osc99(payload)
+                        } else {
+                            GraphicsStreamItem::Osc9(payload)
+                        });
+                        self.state = StreamState::Ground;
+                        normal_start = i + 1;
+                    } else if b == 0x1b {
+                        self.state = if is_osc99 {
+                            StreamState::Osc99BodyEsc
+                        } else {
+                            StreamState::Osc9BodyEsc
+                        };
+                    } else {
+                        self.buffer.push(b);
+                    }
+                },
+                StreamState::Osc9BodyEsc | StreamState::Osc99BodyEsc => {
+                    let is_osc99 = self.state == StreamState::Osc99BodyEsc;
+                    if b == b'\\' {
+                        let payload = std::mem::take(&mut self.buffer);
+                        callback(if is_osc99 {
+                            GraphicsStreamItem::Osc99(payload)
+                        } else {
+                            GraphicsStreamItem::Osc9(payload)
+                        });
+                        self.state = StreamState::Ground;
+                        normal_start = i + 1;
+                    } else {
+                        self.buffer.push(0x1b);
+                        self.buffer.push(b);
+                        self.state = if is_osc99 {
+                            StreamState::Osc99Body
+                        } else {
+                            StreamState::Osc9Body
+                        };
                     }
                 },
                 StreamState::KittyGraphics => {
@@ -2733,6 +2827,7 @@ mod tests {
         parser.advance(input, |item| match item {
             GraphicsStreamItem::Text(t) => text.extend_from_slice(t),
             GraphicsStreamItem::Graphics(g) => graphics.push(g),
+            GraphicsStreamItem::Osc9(_) | GraphicsStreamItem::Osc99(_) => {},
         });
 
         assert_eq!(text, b"HelloWorld");
@@ -2847,6 +2942,7 @@ mod tests {
             parser.advance(std::slice::from_ref(b), |item| match item {
                 GraphicsStreamItem::Text(t) => text.extend_from_slice(t),
                 GraphicsStreamItem::Graphics(g) => graphics.push(g),
+                GraphicsStreamItem::Osc9(_) | GraphicsStreamItem::Osc99(_) => {},
             });
         }
         assert_eq!(text, b"AB\x1b_ZhiC");
@@ -3196,5 +3292,25 @@ mod tests {
         let del_v = GraphicsCommand::parse(b"a=d,d=I,i=11,p=5,q=2").unwrap();
         state.process_command(del_v, Point::default(), 10.0, 20.0);
         assert!(state.placements().is_empty());
+    }
+
+    #[test]
+    fn test_stream_parser_intercepts_osc9_and_osc99_only() {
+        let input = b"hi\x1b]0;title\x07\x1b]90;other\x07\x1b]9;done\x07\x1b]99;i=1;yo\x1b\\end";
+        let mut parser = GraphicsStreamParser::new();
+        let mut text = Vec::new();
+        let mut osc9 = Vec::new();
+        let mut osc99 = Vec::new();
+        for b in input {
+            parser.advance(std::slice::from_ref(b), |item| match item {
+                GraphicsStreamItem::Text(t) => text.extend_from_slice(t),
+                GraphicsStreamItem::Graphics(_) => {},
+                GraphicsStreamItem::Osc9(p) => osc9.push(p),
+                GraphicsStreamItem::Osc99(p) => osc99.push(p),
+            });
+        }
+        assert_eq!(text, b"hi\x1b]0;title\x07\x1b]90;other\x07end");
+        assert_eq!(osc9, vec![b"done".to_vec()]);
+        assert_eq!(osc99, vec![b"i=1;yo".to_vec()]);
     }
 }

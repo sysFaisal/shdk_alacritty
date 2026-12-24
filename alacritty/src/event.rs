@@ -1885,6 +1885,28 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                             self.ctx.display.window.set_title(window_config.identity.title.clone());
                         }
                     },
+                    TerminalEvent::Notification(notif) => {
+                        if !self.ctx.terminal.is_focused {
+                            self.ctx.window().set_urgent(true);
+                        }
+                        let summary = if notif.title.is_empty() {
+                            "Alacritty"
+                        } else {
+                            notif.title.as_str()
+                        };
+                        #[cfg(all(unix, not(target_os = "macos")))]
+                        {
+                            if notif.body.is_empty() {
+                                let args = ["-a", "Alacritty", "--", summary];
+                                self.ctx.spawn_daemon("notify-send", args);
+                            } else {
+                                let args = ["-a", "Alacritty", "--", summary, notif.body.as_str()];
+                                self.ctx.spawn_daemon("notify-send", args);
+                            }
+                        }
+                        #[cfg(any(not(unix), target_os = "macos"))]
+                        debug!("Desktop notification: {summary}: {}", notif.body);
+                    },
                     TerminalEvent::Bell => {
                         // Set window urgency hint when window is not focused.
                         let focused = self.ctx.terminal.is_focused;

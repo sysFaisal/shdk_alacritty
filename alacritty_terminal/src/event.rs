@@ -3,6 +3,7 @@ use std::fmt::{self, Debug, Formatter};
 use std::process::ExitStatus;
 use std::sync::Arc;
 
+use crate::notifications::DesktopNotification;
 use crate::term::ClipboardType;
 use crate::vte::ansi::Rgb;
 
@@ -48,6 +49,9 @@ pub enum Event {
     /// New terminal content available.
     Wakeup,
 
+    /// Desktop notification (`OSC 9` / `OSC 99`).
+    Notification(DesktopNotification),
+
     /// Terminal bell ring.
     Bell,
 
@@ -71,6 +75,7 @@ impl Debug for Event {
             Event::MouseCursorDirty => write!(f, "MouseCursorDirty"),
             Event::ResetTitle => write!(f, "ResetTitle"),
             Event::Wakeup => write!(f, "Wakeup"),
+            Event::Notification(notif) => write!(f, "Notification({notif:?})"),
             Event::Bell => write!(f, "Bell"),
             Event::Exit => write!(f, "Exit"),
             Event::ChildExit(status) => write!(f, "ChildExit({status:?})"),

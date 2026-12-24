@@ -18,6 +18,7 @@ use alacritty_terminal::index::Point;
 use alacritty_terminal::term::cell::Flags;
 
 use crate::config::debug::RendererPreference;
+use crate::config::graphics::GraphicsFilter;
 use crate::display::SizeInfo;
 use crate::display::color::Rgb;
 use crate::display::content::RenderableCell;
@@ -207,16 +208,18 @@ impl Renderer {
         graphics: &GraphicsState,
         display_offset: usize,
         tiles: &[PlaceholderTile],
+        filter: GraphicsFilter,
     ) {
         if graphics.placements().is_empty()
             && tiles.is_empty()
             && graphics.images().is_empty()
             && self.image_renderer.textures.is_empty()
         {
+            self.image_renderer.filter = filter;
             return;
         }
 
-        self.image_renderer.prepare(size_info, graphics, display_offset, tiles);
+        self.image_renderer.prepare(size_info, graphics, display_offset, tiles, filter);
 
         match &mut self.text_renderer {
             TextRendererProvider::Gles2(renderer) => renderer.reset_active_tex(),
@@ -595,6 +598,7 @@ struct ImageRenderer {
     vao: gl::types::GLuint,
     vbo: gl::types::GLuint,
     textures: HashMap<u32, ImageTexture>,
+    filter: GraphicsFilter,
     // Draw-order batches: a new batch starts whenever the texture changes so
     // quads across textures are drawn in strict z-index order.
     batch_buffers: Vec<(gl::types::GLuint, Vec<f32>)>,
@@ -655,6 +659,7 @@ impl ImageRenderer {
             vao,
             vbo,
             textures: HashMap::new(),
+            filter: GraphicsFilter::default(),
             batch_buffers: Vec::new(),
             needed_images: HashSet::new(),
             placement_order: Vec::new(),
@@ -667,7 +672,15 @@ impl ImageRenderer {
         graphics: &GraphicsState,
         display_offset: usize,
         tiles: &[PlaceholderTile],
+        filter: GraphicsFilter,
     ) {
+        let gl_filter = match filter {
+            GraphicsFilter::Linear => gl::LINEAR as i32,
+            GraphicsFilter::Nearest => gl::NEAREST as i32,
+        };
+        let filter_changed = self.filter != filter;
+        self.filter = filter;
+
         unsafe {
             // 1. Remove deleted textures.
             self.textures.retain(|id, entry| {
@@ -714,6 +727,15 @@ impl ImageRenderer {
                 return;
             }
 
+            if filter_changed {
+                for entry in self.textures.values() {
+                    gl::BindTexture(gl::TEXTURE_2D, entry.tex);
+                    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl_filter);
+                    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl_filter);
+                }
+                gl::BindTexture(gl::TEXTURE_2D, 0);
+            }
+
             for id in &self.needed_images {
                 let Some(img) = graphics.images().get(id) else { continue };
                 match self.textures.get_mut(id) {
@@ -758,12 +780,12 @@ impl ImageRenderer {
                         gl::TexParameteri(
                             gl::TEXTURE_2D,
                             gl::TEXTURE_MIN_FILTER,
-                            gl::LINEAR as i32,
+                            gl_filter,
                         );
                         gl::TexParameteri(
                             gl::TEXTURE_2D,
                             gl::TEXTURE_MAG_FILTER,
-                            gl::LINEAR as i32,
+                            gl_filter,
                         );
                         gl::TexParameteri(
                             gl::TEXTURE_2D,

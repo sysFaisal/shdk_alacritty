@@ -12,6 +12,7 @@ fuzz_target!(|data: &[u8]| {
             GraphicsStreamItem::Graphics(g) => {
                 let _ = alacritty_terminal::graphics::GraphicsCommand::parse(&g);
             },
+            GraphicsStreamItem::Osc9(_) | GraphicsStreamItem::Osc99(_) => {},
         });
     }
 });

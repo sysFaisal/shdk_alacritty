@@ -979,7 +979,13 @@ impl Display {
             cell.extra = None;
         }
 
-        self.renderer.prepare_images(&size_info, &graphics, display_offset, &placeholder_tiles);
+        self.renderer.prepare_images(
+            &size_info,
+            &graphics,
+            display_offset,
+            &placeholder_tiles,
+            config.graphics.filter,
+        );
         for placement in graphics.placements() {
             if placement.parent_image_id == 0 {
                 continue;

@@ -20,6 +20,7 @@ use crate::graphics::{
     should_decode_async,
 };
 use crate::index::Point;
+use crate::notifications::NotificationState;
 use crate::sync::FairMutex;
 use crate::term::Term;
 use crate::{thread, tty};
@@ -160,8 +161,20 @@ where
             // Parse the incoming bytes.
             let terminal = &mut **terminal;
             let parser = &mut state.parser;
+            let notifications = &mut state.notifications;
+            let event_proxy = &self.event_proxy;
             state.graphics_parser.advance(&buf[..unprocessed], |item| match item {
                 GraphicsStreamItem::Text(text) => parser.advance(terminal, text),
+                GraphicsStreamItem::Osc9(bytes) => {
+                    if let Some(notif) = notifications.parse_osc9(&bytes) {
+                        event_proxy.send_event(Event::Notification(notif));
+                    }
+                },
+                GraphicsStreamItem::Osc99(bytes) => {
+                    if let Some(notif) = notifications.parse_osc99(&bytes) {
+                        event_proxy.send_event(Event::Notification(notif));
+                    }
+                },
                 GraphicsStreamItem::Graphics(bytes) => {
                     // Inside a synchronized update (CSI ?2026h) the parser holds the preceding
                     // text, including cursor moves, in its sync buffer. Flush it so the graphics
@@ -452,6 +465,7 @@ pub struct State {
     writing: Option<Writing>,
     parser: ansi::Processor,
     graphics_parser: GraphicsStreamParser,
+    notifications: NotificationState,
 }
 
 impl State {

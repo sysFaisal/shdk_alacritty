@@ -652,6 +652,13 @@ This section documents the *[graphics]* table of the configuration file.
 
 	Default: _64_
 
+*filter* = _"linear"_ | _"nearest"_
+
+	Texture sampling filter used when scaling Kitty graphics images. Use
+	_"nearest"_ for crisp pixel art, diagrams, or QR codes.
+
+	Default: _"linear"_
+
 # TERMINAL
 
 This section documents the *[terminal]* table of the configuration file.

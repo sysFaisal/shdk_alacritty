@@ -78,7 +78,15 @@ This fork implements the Kitty Graphics Protocol, enabling high-resolution image
 # Soft cap for stored decoded image data in MiB (range: 1..=4096).
 # Oldest unreferenced images are evicted when exceeded; referenced images are retained.
 memory_limit = 64
+
+# Texture sampling filter: "linear" (smooth) or "nearest" (sharp pixel art / QR codes).
+filter = "linear"
 ```
+
+### Desktop Notifications (`OSC 9` / `OSC 99`)
+- Supports simple `OSC 9;<message>` notifications (ignoring `OSC 9;4;...` progress reports).
+- Supports Kitty `OSC 99;<metadata>;<payload>` notifications (`i=`, `p=title|body`, `d=0|1`, `e=0|1` base64).
+- Dispatched on Linux via `notify-send -a Alacritty -- ...` and sets window urgency when unfocused.
 
 ---
 
