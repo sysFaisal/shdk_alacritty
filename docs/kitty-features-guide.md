@@ -66,10 +66,13 @@ vertical = 2
 
 This fork implements the Kitty Graphics Protocol, enabling high-resolution image rendering inside terminal applications such as [Yazi](https://github.com/sxyazi/yazi), Neovim image plugins, and CLI dashboards.
 
-### Supported Modes:
-- **Direct Placement (`U=0`):** Direct image display with sub-rectangle cropping support.
-- **Unicode Placeholders (`U=1`):** Decoupled grid layout with 310-entry Unicode diacritic row/column mapping.
-- **Automatic Scrolling:** Images track grid scrolling and display offset changes.
+### Supported Modes & Protocol Features:
+- **Direct Placement (`U=0`):** Sub-rectangle cropping (`x`/`y`/`w`/`h`), sub-cell pixel offsets (`X`/`Y`), and `z`-index layering.
+- **Unicode Placeholders (`U=1`):** Decoupled grid layout with 310-entry Unicode diacritic row/column mapping, placement IDs, and `z`-index pass support (`UnderText` / `OverText`).
+- **Relative Placements (`P`/`Q`/`H`/`V`):** Anchor direct placements to direct or virtual parent placements (up to depth 8) with scroll tracking, cycle/depth/parent validation (`ECYCLE`, `ETOODEEP`, `ENOPARENT`), and cascading deletion.
+- **Animations (`a=f`, `a=a`, `a=c`, `d=f|F`):** Client-driven frame transfer (including off-thread decode for heavy `a=f` payloads), playback/loop control, frame composition, and frame deletion. Note: like Kitty, the terminal plays frames sent by clients (RGB/RGBA/PNG/indexed) and does **not** decode `.gif`/`.webp` files directly from disk.
+- **Formats & Transports:** Raw RGB (`f=24`), RGBA (`f=32`), PNG (`f=100`, including 16-bit & low-bit/indexed via `normalize_to_color8()`), Kitty 0.50 indexed color (`f=8`/`f=16`) mapped to the **active terminal theme palette** (plus live OSC overrides), zlib compression (`o=z`), and `t=d|f|t|s` with byte offset/length (`O=`/`S=`).
+- **Query & Lifecycle:** Payload validation on `a=q`, Kitty 0.50 `e=` feature queries (`t`, `T`, `p`, `d`, `q`, `f`, `a`, `c`), `I=` image number echoing, `N=1` transient-first eviction priority, and automatic scroll/alt-screen separation.
 
 ### Configuration:
 

@@ -88,7 +88,8 @@ keybinding action, or by executing the `alacritty msg create-window` subcommand.
 ## Kitty Ported Features (Custom)
 
 This fork includes ports of Kitty's GPU cursor trail and Kitty graphics protocol:
-- **GPU Cursor Trail:** Smooth, exponential ease-out cursor trail animation rendered via OpenGL shader.
-- **Kitty Graphics Protocol:** High-performance image rendering supporting Unicode placeholders (`U=1`) for Yazi and terminal image previews.
+- **GPU Cursor Trail:** Smooth, exponential ease-out cursor trail animation rendered via OpenGL shader (with `color`, `opacity`, `disable_in_alt_screen`, and refresh-rate frame pacing).
+- **Kitty Graphics Protocol:** High-performance image rendering supporting direct placements (`U=0`), Unicode placeholders (`U=1`), relative placements (`P`/`Q`/`H`/`V`), client-driven animations (`a=f`/`a=a`/`a=c`, `d=f|F`), zlib compression (`o=z`), active-theme `f=8`/`f=16` indexed colors, off-thread decoding, and `[graphics] filter = "linear" | "nearest"`.
+- **Desktop Notifications:** Supports `OSC 9` and Kitty `OSC 99` (dispatched via `notify-send` on Linux).
 
 For detailed configuration instructions, units, and conversion guides, see [Kitty Features Guide](kitty-features-guide.md).
