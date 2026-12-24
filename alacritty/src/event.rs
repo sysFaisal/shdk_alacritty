@@ -446,6 +446,14 @@ impl ApplicationHandler<Event> for Processor {
                     }
 
                     event_loop.exit();
+                } else {
+                    // Free the closed window's allocations before returning unused heap pages to
+                    // the OS on glibc systems.
+                    drop(window_context);
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    unsafe {
+                        libc::malloc_trim(0);
+                    }
                 }
             },
             // NOTE: This event bypasses batching to minimize input latency.

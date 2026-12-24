@@ -23,12 +23,17 @@ this thing is pretty much pure vibe coding and a weekend side project.
 ## what's inside
 
 ### 1. kitty cursor trail
-ported the 4-corner directional easing math from kitty directly into an opengl shader. you can adjust the decay speed and jump thresholds in the config.
+ported the 4-corner directional easing math from kitty directly into an opengl shader. supports decay speed, jump thresholds, custom `color`, `opacity`, `disable_in_alt_screen`, and monitor refresh-rate frame pacing.
 
 ### 2. kitty graphics protocol
-handles image placement sequences and unicode placeholders (`U=1`). tools like yazi can render image previews inside the terminal without crashing or spitting out tofu boxes.
+handles direct placements (`U=0`), unicode placeholders (`U=1`), relative placements (`P`/`Q`/`H`/`V`), animations (`a=f`/`a=a`/`a=c`, `d=f|F`), zlib compression (`o=z`), `f=8`/`f=16` active-theme indexed colors, feature queries (`a=q` with `e=`), off-thread decoding, scissor clipping, premultiplied alpha, and configurable `[graphics]` `memory_limit` & `filter` (`"linear"` / `"nearest"`).
 
-### 3. ghostty-style cell layout
+*(note: like kitty, animations play frames sent by client apps — the terminal does not decode `.gif`/`.webp` files directly.)*
+
+### 3. desktop notifications (`OSC 9` / `OSC 99`)
+supports `OSC 9` (ignoring `OSC 9;4;...` progress bars) and kitty `OSC 99` (including chunked `d=0|1` and base64 `e=1`), dispatched on linux via `notify-send`.
+
+### 4. ghostty-style cell layout
 instead of packing heavy image structures into every cell, images live in a separate texture store. this prevents memory bloat in huge scrollbacks and stops text from randomly vanishing or breaking subpixel font blending.
 
 ---
@@ -51,6 +56,10 @@ slow = 400
 [cursor.trail.start_threshold]
 horizontal = 2
 vertical = 2
+
+[graphics]
+memory_limit = 64
+filter = "linear" # or "nearest" for crisp pixel art / QR codes
 ```
 
 for more details and technical notes, check out:

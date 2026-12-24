@@ -67,6 +67,13 @@ use crate::macos::locale;
 use crate::polling::{IoListener, ipc};
 
 fn main() -> Result<(), Box<dyn Error>> {
+    // Limit glibc malloc arenas to reduce heap fragmentation across multi-window threads
+    // without leaking MALLOC_ARENA_MAX into child shell processes.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+
     #[cfg(windows)]
     panic::attach_handler();
 
