@@ -557,6 +557,15 @@ impl GraphicsState {
         }
     }
 
+    /// Whether no images, placements, virtual placements, or chunk buffers are stored.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty()
+            && self.placements.is_empty()
+            && self.virtual_placements.is_empty()
+            && self.chunk_buffer.is_none()
+    }
+
     /// Monotonic counter incremented whenever `clear()` discards graphics state.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -628,19 +637,21 @@ impl GraphicsState {
         let mut cur_id = parent_image_id;
         let mut cur_pid = parent_placement_id;
         let mut depth = 1usize;
-        let mut visited: Vec<(u32, u32)> = Vec::new();
+        let mut visited = [(0u32, 0u32); MAX_RELATIVE_PLACEMENT_DEPTH];
+        let mut visited_len = 0usize;
 
         loop {
             if placement_id != 0 && cur_id == image_id && cur_pid == placement_id {
                 return Err("ECYCLE");
             }
-            if visited.contains(&(cur_id, cur_pid)) {
+            if visited[..visited_len].contains(&(cur_id, cur_pid)) {
                 return Err("ECYCLE");
             }
             if depth > MAX_RELATIVE_PLACEMENT_DEPTH {
                 return Err("ETOODEEP");
             }
-            visited.push((cur_id, cur_pid));
+            visited[visited_len] = (cur_id, cur_pid);
+            visited_len += 1;
 
             if let Some(parent) = self
                 .placements
@@ -714,13 +725,16 @@ impl GraphicsState {
         let mut acc_v = placement.rel_v;
         let mut cur_id = placement.parent_image_id;
         let mut cur_pid = placement.parent_placement_id;
-        let mut visited: Vec<(u32, u32)> = vec![(placement.image_id, placement.placement_id)];
+        let mut visited = [(0u32, 0u32); MAX_RELATIVE_PLACEMENT_DEPTH + 2];
+        visited[0] = (placement.image_id, placement.placement_id);
+        let mut visited_len = 1usize;
 
         for _ in 0..=MAX_RELATIVE_PLACEMENT_DEPTH {
-            if visited.contains(&(cur_id, cur_pid)) {
+            if visited[..visited_len].contains(&(cur_id, cur_pid)) {
                 return None;
             }
-            visited.push((cur_id, cur_pid));
+            visited[visited_len] = (cur_id, cur_pid);
+            visited_len += 1;
 
             if let Some(parent) = self
                 .placements
@@ -776,6 +790,31 @@ impl GraphicsState {
         self.images
             .values()
             .any(|img| img.playback == AnimationPlayback::Running && img.frame_count() > 1)
+    }
+
+    /// Inspect running animations without mutating state.
+    /// Returns `(needs_advance, soonest_wait)` so callers avoid cloning/damaging when no frame is due.
+    pub fn animation_poll(&self, now: Instant) -> (bool, Option<Duration>) {
+        let mut soonest: Option<Duration> = None;
+        let mut needs_advance = false;
+        for img in self.images.values() {
+            if img.playback != AnimationPlayback::Running || img.frame_count() <= 1 {
+                continue;
+            }
+            match img.next_frame_at {
+                None => {
+                    needs_advance = true;
+                },
+                Some(deadline) if now >= deadline => {
+                    needs_advance = true;
+                },
+                Some(deadline) => {
+                    let wait = deadline.saturating_duration_since(now);
+                    soonest = Some(soonest.map_or(wait, |s| s.min(wait)));
+                },
+            }
+        }
+        (needs_advance, soonest)
     }
 
     /// Advance running animations whose deadline has elapsed. Returns the
@@ -2333,17 +2372,22 @@ impl GraphicsStreamParser {
         let mut i = 0;
 
         while i < bytes.len() {
-            let b = bytes[i];
             match self.state {
                 StreamState::Ground => {
-                    if b == 0x1b {
-                        if i > normal_start {
-                            callback(GraphicsStreamItem::Text(&bytes[normal_start..i]));
+                    if let Some(rel) = memchr::memchr(0x1b, &bytes[i..]) {
+                        let esc_pos = i + rel;
+                        if esc_pos > normal_start {
+                            callback(GraphicsStreamItem::Text(&bytes[normal_start..esc_pos]));
                         }
                         self.state = StreamState::Esc;
+                        i = esc_pos + 1;
+                        continue;
+                    } else {
+                        break;
                     }
                 },
                 StreamState::Esc => {
+                    let b = bytes[i];
                     if b == b'_' {
                         self.state = StreamState::ApcStart;
                     } else if b == b']' {
@@ -2356,6 +2400,7 @@ impl GraphicsStreamParser {
                     }
                 },
                 StreamState::ApcStart => {
+                    let b = bytes[i];
                     if b == b'G' {
                         self.state = StreamState::KittyGraphics;
                         self.buffer.clear();
@@ -2367,6 +2412,7 @@ impl GraphicsStreamParser {
                     }
                 },
                 StreamState::OscStart => {
+                    let b = bytes[i];
                     if b == b'9' {
                         self.state = StreamState::Osc9;
                     } else {
@@ -2377,6 +2423,7 @@ impl GraphicsStreamParser {
                     }
                 },
                 StreamState::Osc9 => {
+                    let b = bytes[i];
                     if b == b';' {
                         self.state = StreamState::Osc9Body;
                         self.buffer.clear();
@@ -2390,6 +2437,7 @@ impl GraphicsStreamParser {
                     }
                 },
                 StreamState::Osc99 => {
+                    let b = bytes[i];
                     if b == b';' {
                         self.state = StreamState::Osc99Body;
                         self.buffer.clear();
@@ -2402,32 +2450,48 @@ impl GraphicsStreamParser {
                 },
                 StreamState::Osc9Body | StreamState::Osc99Body => {
                     let is_osc99 = self.state == StreamState::Osc99Body;
-                    if self.buffer.len()
-                        >= crate::notifications::MAX_NOTIFICATION_PAYLOAD_SIZE
-                    {
-                        self.buffer.clear();
-                        self.state = StreamState::Ground;
-                        normal_start = i + 1;
-                    } else if b == 0x07 {
-                        let payload = std::mem::take(&mut self.buffer);
-                        callback(if is_osc99 {
-                            GraphicsStreamItem::Osc99(payload)
+                    let limit = crate::notifications::MAX_NOTIFICATION_PAYLOAD_SIZE;
+                    if let Some(rel) = memchr::memchr2(0x1b, 0x07, &bytes[i..]) {
+                        let end = i + rel;
+                        if self.buffer.len().saturating_add(rel) >= limit {
+                            self.buffer.clear();
+                            self.state = StreamState::Ground;
+                            normal_start = end + 1;
                         } else {
-                            GraphicsStreamItem::Osc9(payload)
-                        });
-                        self.state = StreamState::Ground;
-                        normal_start = i + 1;
-                    } else if b == 0x1b {
-                        self.state = if is_osc99 {
-                            StreamState::Osc99BodyEsc
-                        } else {
-                            StreamState::Osc9BodyEsc
-                        };
+                            self.buffer.extend_from_slice(&bytes[i..end]);
+                            if bytes[end] == 0x07 {
+                                let payload = std::mem::take(&mut self.buffer);
+                                callback(if is_osc99 {
+                                    GraphicsStreamItem::Osc99(payload)
+                                } else {
+                                    GraphicsStreamItem::Osc9(payload)
+                                });
+                                self.state = StreamState::Ground;
+                                normal_start = end + 1;
+                            } else {
+                                self.state = if is_osc99 {
+                                    StreamState::Osc99BodyEsc
+                                } else {
+                                    StreamState::Osc9BodyEsc
+                                };
+                            }
+                        }
+                        i = end + 1;
+                        continue;
                     } else {
-                        self.buffer.push(b);
+                        let rem = bytes.len() - i;
+                        if self.buffer.len().saturating_add(rem) >= limit {
+                            self.buffer.clear();
+                            self.state = StreamState::Ground;
+                            normal_start = bytes.len();
+                        } else {
+                            self.buffer.extend_from_slice(&bytes[i..]);
+                        }
+                        break;
                     }
                 },
                 StreamState::Osc9BodyEsc | StreamState::Osc99BodyEsc => {
+                    let b = bytes[i];
                     let is_osc99 = self.state == StreamState::Osc99BodyEsc;
                     if b == b'\\' {
                         let payload = std::mem::take(&mut self.buffer);
@@ -2449,22 +2513,39 @@ impl GraphicsStreamParser {
                     }
                 },
                 StreamState::KittyGraphics => {
-                    if self.buffer.len() >= MAX_GRAPHICS_PAYLOAD_SIZE {
-                        self.buffer.clear();
-                        self.state = StreamState::Ground;
-                        normal_start = i + 1;
-                    } else if b == 0x07 {
-                        let payload = std::mem::take(&mut self.buffer);
-                        callback(GraphicsStreamItem::Graphics(payload));
-                        self.state = StreamState::Ground;
-                        normal_start = i + 1;
-                    } else if b == 0x1b {
-                        self.state = StreamState::KittyGraphicsEsc;
+                    if let Some(rel) = memchr::memchr2(0x1b, 0x07, &bytes[i..]) {
+                        let end = i + rel;
+                        if self.buffer.len().saturating_add(rel) >= MAX_GRAPHICS_PAYLOAD_SIZE {
+                            self.buffer.clear();
+                            self.state = StreamState::Ground;
+                            normal_start = end + 1;
+                        } else {
+                            self.buffer.extend_from_slice(&bytes[i..end]);
+                            if bytes[end] == 0x07 {
+                                let payload = std::mem::take(&mut self.buffer);
+                                callback(GraphicsStreamItem::Graphics(payload));
+                                self.state = StreamState::Ground;
+                                normal_start = end + 1;
+                            } else {
+                                self.state = StreamState::KittyGraphicsEsc;
+                            }
+                        }
+                        i = end + 1;
+                        continue;
                     } else {
-                        self.buffer.push(b);
+                        let rem = bytes.len() - i;
+                        if self.buffer.len().saturating_add(rem) >= MAX_GRAPHICS_PAYLOAD_SIZE {
+                            self.buffer.clear();
+                            self.state = StreamState::Ground;
+                            normal_start = bytes.len();
+                        } else {
+                            self.buffer.extend_from_slice(&bytes[i..]);
+                        }
+                        break;
                     }
                 },
                 StreamState::KittyGraphicsEsc => {
+                    let b = bytes[i];
                     if b == b'\\' {
                         let payload = std::mem::take(&mut self.buffer);
                         callback(GraphicsStreamItem::Graphics(payload));
@@ -3312,5 +3393,34 @@ mod tests {
         assert_eq!(text, b"hi\x1b]0;title\x07\x1b]90;other\x07end");
         assert_eq!(osc9, vec![b"done".to_vec()]);
         assert_eq!(osc99, vec![b"i=1;yo".to_vec()]);
+    }
+
+    #[test]
+    fn test_is_empty_and_animation_poll() {
+        let mut state = GraphicsState::new();
+        assert!(state.is_empty());
+
+        let f1 = GraphicsCommand::parse(b"a=t,i=1,f=32,s=1,v=1,q=2;/wAA/w==").unwrap();
+        state.process_command(f1, Point::default(), 10.0, 20.0);
+        assert!(!state.is_empty());
+
+        let green = Base64.encode([0u8, 255, 0, 255]);
+        let f2 = GraphicsCommand::parse(
+            format!("a=f,i=1,f=32,s=1,v=1,z=5000,X=1,q=2;{green}").as_bytes(),
+        )
+        .unwrap();
+        state.process_command(f2, Point::default(), 10.0, 20.0);
+        let start = GraphicsCommand::parse(b"a=a,i=1,s=3,v=1,q=2").unwrap();
+        state.process_command(start, Point::default(), 10.0, 20.0);
+
+        let (needs_advance, wait) = state.animation_poll(Instant::now());
+        assert!(!needs_advance, "animation deadline has not elapsed yet");
+        assert!(wait.is_some());
+
+        let (needs_advance, _) = state.animation_poll(Instant::now() + Duration::from_secs(10));
+        assert!(needs_advance, "animation deadline has elapsed");
+
+        state.clear();
+        assert!(state.is_empty());
     }
 }

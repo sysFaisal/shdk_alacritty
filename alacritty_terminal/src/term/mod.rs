@@ -447,8 +447,9 @@ impl<T> Term<T> {
         &mut self,
         now: std::time::Instant,
     ) -> Option<std::time::Duration> {
-        if !self.graphics.has_running_animations() {
-            return None;
+        let (needs_advance, soonest) = self.graphics.animation_poll(now);
+        if !needs_advance {
+            return soonest;
         }
         let next = Arc::make_mut(&mut self.graphics).advance_animations(now);
         self.mark_fully_damaged();
@@ -466,6 +467,15 @@ impl<T> Term<T> {
     /// Resolve the active palette for `f=8`/`f=16` by overlaying dynamic OSC color overrides
     /// onto the configured terminal theme palette.
     pub fn graphics_palette(&self) -> Arc<GraphicsPalette> {
+        let has_override = (0..256).any(|idx| self.colors[idx].is_some())
+            || self.colors[NamedColor::Background].is_some()
+            || self.colors[NamedColor::Foreground].is_some()
+            || self.colors[NamedColor::Cursor].is_some();
+        if !has_override {
+            if let Some(theme) = &self.theme_palette {
+                return Arc::clone(theme);
+            }
+        }
         let mut palette = self
             .theme_palette
             .as_deref()
@@ -959,11 +969,15 @@ impl<T> Term<T> {
 
             // Alt screen starts with no images; primary graphics stay dormant.
             mem::swap(&mut self.graphics, &mut self.inactive_graphics);
-            Arc::make_mut(&mut self.graphics).clear();
+            if !self.graphics.is_empty() {
+                Arc::make_mut(&mut self.graphics).clear();
+            }
         } else {
             // Restore primary graphics and discard the alt screen's images.
             mem::swap(&mut self.graphics, &mut self.inactive_graphics);
-            Arc::make_mut(&mut self.inactive_graphics).clear();
+            if !self.inactive_graphics.is_empty() {
+                Arc::make_mut(&mut self.inactive_graphics).clear();
+            }
         }
 
         mem::swap(&mut self.keyboard_mode_stack, &mut self.inactive_keyboard_mode_stack);
@@ -1002,8 +1016,16 @@ impl<T> Term<T> {
 
         // Scroll between origin and bottom
         self.grid.scroll_down(&region, lines);
-        let full_screen = region.start <= Line(0) && region.end >= Line(self.screen_lines() as i32);
-        Arc::make_mut(&mut self.graphics).scroll_down(region.start, region.end, lines, full_screen);
+        if !self.graphics.placements().is_empty() {
+            let full_screen =
+                region.start <= Line(0) && region.end >= Line(self.screen_lines() as i32);
+            Arc::make_mut(&mut self.graphics).scroll_down(
+                region.start,
+                region.end,
+                lines,
+                full_screen,
+            );
+        }
         self.mark_fully_damaged();
     }
 
@@ -1023,8 +1045,16 @@ impl<T> Term<T> {
         self.selection = self.selection.take().and_then(|s| s.rotate(self, &region, lines as i32));
 
         self.grid.scroll_up(&region, lines);
-        let full_screen = region.start <= Line(0) && region.end >= Line(self.screen_lines() as i32);
-        Arc::make_mut(&mut self.graphics).scroll_up(region.start, region.end, lines, full_screen);
+        if !self.graphics.placements().is_empty() {
+            let full_screen =
+                region.start <= Line(0) && region.end >= Line(self.screen_lines() as i32);
+            Arc::make_mut(&mut self.graphics).scroll_up(
+                region.start,
+                region.end,
+                lines,
+                full_screen,
+            );
+        }
 
         // Scroll vi mode cursor.
         let viewport_top = Line(-(self.grid.display_offset() as i32));
@@ -1046,7 +1076,9 @@ impl<T> Term<T> {
 
         // Clear grid.
         self.grid.reset_region(..);
-        Arc::make_mut(&mut self.graphics).clear();
+        if !self.graphics.is_empty() {
+            Arc::make_mut(&mut self.graphics).clear();
+        }
         self.mark_fully_damaged();
     }
 
@@ -2049,7 +2081,9 @@ impl<T: EventListener> Handler for Term<T> {
                 }
 
                 self.selection = None;
-                Arc::make_mut(&mut self.graphics).clear();
+                if !self.graphics.is_empty() {
+                    Arc::make_mut(&mut self.graphics).clear();
+                }
             },
             ansi::ClearMode::Saved if self.history_size() > 0 => {
                 self.grid.clear_history();
@@ -2089,8 +2123,12 @@ impl<T: EventListener> Handler for Term<T> {
         self.cursor_style = None;
         self.grid.reset();
         self.inactive_grid.reset();
-        Arc::make_mut(&mut self.graphics).clear();
-        Arc::make_mut(&mut self.inactive_graphics).clear();
+        if !self.graphics.is_empty() {
+            Arc::make_mut(&mut self.graphics).clear();
+        }
+        if !self.inactive_graphics.is_empty() {
+            Arc::make_mut(&mut self.inactive_graphics).clear();
+        }
         self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
         self.tabs = TabStops::new(self.columns());
         self.title_stack = Vec::new();

@@ -919,64 +919,68 @@ impl Display {
         // (image_id, placement_id, viewport_line, row, col) of the previous placeholder cell.
         let mut prev_tile: Option<(u32, u32, usize, usize, usize)> = None;
 
-        for cell in &mut grid_cells {
-            if cell.character != '\u{10EEEE}' {
-                continue;
+        if !graphics.virtual_placements().is_empty() {
+            for cell in &mut grid_cells {
+                if cell.character != '\u{10EEEE}' {
+                    continue;
+                }
+                let low_id =
+                    ((cell.fg.r as u32) << 16) | ((cell.fg.g as u32) << 8) | (cell.fg.b as u32);
+                let placement_id = cell.underline_color.map_or(0, |c| {
+                    ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32)
+                });
+                let zerowidth = cell.extra.as_ref().and_then(|e| e.zerowidth.as_ref());
+                let r =
+                    zerowidth.and_then(|z| z.first()).and_then(|&c| diacritic_to_num(c as u32));
+                let c = zerowidth.and_then(|z| z.get(1)).and_then(|&c| diacritic_to_num(c as u32));
+                let msb =
+                    zerowidth.and_then(|z| z.get(2)).and_then(|&c| diacritic_to_num(c as u32));
+
+                let prev_left = prev_tile.filter(|&(pid, pplace, pline, _, pcol)| {
+                    pid & 0x00FF_FFFF == low_id
+                        && pplace == placement_id
+                        && pline == cell.point.line
+                        && pcol + 1 == cell.point.column.0
+                });
+                let msb_val = match msb {
+                    Some(msb) => msb as u32,
+                    None => prev_left.map_or(0, |(pid, ..)| pid >> 24),
+                };
+                let image_id = low_id | (msb_val << 24);
+
+                let prev_same = prev_tile.filter(|&(pid, pplace, pline, _, pcol)| {
+                    pid == image_id
+                        && pplace == placement_id
+                        && pline == cell.point.line
+                        && pcol + 1 == cell.point.column.0
+                });
+                let (row, col) = match (r, c) {
+                    (Some(row), Some(col)) => (row, col),
+                    (Some(row), None) => {
+                        (row, prev_same.map_or(0, |(_, _, _, _, pcol)| pcol + 1))
+                    },
+                    (None, Some(col)) => {
+                        (prev_same.map_or(0, |(_, _, _, prow, _)| prow), col)
+                    },
+                    (None, None) => match prev_same {
+                        Some((_, _, _, prow, pcol)) => (prow, pcol + 1),
+                        None => (0, 0),
+                    },
+                };
+
+                prev_tile = Some((image_id, placement_id, cell.point.line, row, col));
+                placeholder_tiles.push(PlaceholderTile {
+                    point: cell.point,
+                    image_id,
+                    placement_id,
+                    row,
+                    col,
+                });
+
+                // Suppress character glyph and diacritics so FreeType doesn't draw '■'
+                cell.character = ' ';
+                cell.extra = None;
             }
-            let low_id =
-                ((cell.fg.r as u32) << 16) | ((cell.fg.g as u32) << 8) | (cell.fg.b as u32);
-            let placement_id = cell.underline_color.map_or(0, |c| {
-                ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32)
-            });
-            let zerowidth = cell.extra.as_ref().and_then(|e| e.zerowidth.as_ref());
-            let r = zerowidth.and_then(|z| z.first()).and_then(|&c| diacritic_to_num(c as u32));
-            let c = zerowidth.and_then(|z| z.get(1)).and_then(|&c| diacritic_to_num(c as u32));
-            let msb = zerowidth.and_then(|z| z.get(2)).and_then(|&c| diacritic_to_num(c as u32));
-
-            let prev_left = prev_tile.filter(|&(pid, pplace, pline, _, pcol)| {
-                pid & 0x00FF_FFFF == low_id
-                    && pplace == placement_id
-                    && pline == cell.point.line
-                    && pcol + 1 == cell.point.column.0
-            });
-            let msb_val = match msb {
-                Some(msb) => msb as u32,
-                None => prev_left.map_or(0, |(pid, ..)| pid >> 24),
-            };
-            let image_id = low_id | (msb_val << 24);
-
-            let prev_same = prev_tile.filter(|&(pid, pplace, pline, _, pcol)| {
-                pid == image_id
-                    && pplace == placement_id
-                    && pline == cell.point.line
-                    && pcol + 1 == cell.point.column.0
-            });
-            let (row, col) = match (r, c) {
-                (Some(row), Some(col)) => (row, col),
-                (Some(row), None) => {
-                    (row, prev_same.map_or(0, |(_, _, _, _, pcol)| pcol + 1))
-                },
-                (None, Some(col)) => {
-                    (prev_same.map_or(0, |(_, _, _, prow, _)| prow), col)
-                },
-                (None, None) => match prev_same {
-                    Some((_, _, _, prow, pcol)) => (prow, pcol + 1),
-                    None => (0, 0),
-                },
-            };
-
-            prev_tile = Some((image_id, placement_id, cell.point.line, row, col));
-            placeholder_tiles.push(PlaceholderTile {
-                point: cell.point,
-                image_id,
-                placement_id,
-                row,
-                col,
-            });
-
-            // Suppress character glyph and diacritics so FreeType doesn't draw '■'
-            cell.character = ' ';
-            cell.extra = None;
         }
 
         self.renderer.prepare_images(

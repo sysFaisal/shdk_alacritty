@@ -496,6 +496,7 @@ impl TrailRenderer {
     fn draw(&self, trail: CursorTrail) {
         let (r, g, b) = trail.color.as_tuple();
         unsafe {
+            #[cfg(debug_assertions)]
             while gl::GetError() != gl::NO_ERROR {}
             gl::UseProgram(self.program.id());
 
@@ -597,29 +598,35 @@ struct ImageRenderer {
     program: ShaderProgram,
     vao: gl::types::GLuint,
     vbo: gl::types::GLuint,
+    vbo_capacity: usize,
     textures: HashMap<u32, ImageTexture>,
     filter: GraphicsFilter,
-    // Draw-order batches: a new batch starts whenever the texture changes so
-    // quads across textures are drawn in strict z-index order.
-    batch_buffers: Vec<(gl::types::GLuint, Vec<f32>)>,
+    has_under_text: bool,
+    has_over_text: bool,
+    // Reused flat vertex buffer and per-texture draw ranges `(tex, first_vertex, vertex_count)`
+    // so rendering allocates zero heap memory per frame and uploads once per pass.
+    vertices: Vec<f32>,
+    batches: Vec<(gl::types::GLuint, i32, i32)>,
     // Reused per-frame scratch buffers to avoid allocation churn.
     needed_images: HashSet<u32>,
     placement_order: Vec<usize>,
 }
 
 impl ImageRenderer {
-    /// Append to the current batch only if it uses the same texture; otherwise
-    /// start a new draw batch to preserve z-ordering.
-    fn batch_buffer_for(
-        buffers: &mut Vec<(gl::types::GLuint, Vec<f32>)>,
+    /// Record a 6-vertex quad draw range, coalescing consecutive quads using the same texture.
+    #[inline]
+    fn push_quad_batch(
+        batches: &mut Vec<(gl::types::GLuint, i32, i32)>,
         tex: gl::types::GLuint,
-    ) -> &mut Vec<f32> {
-        if buffers.last().is_some_and(|(t, _)| *t == tex) {
-            &mut buffers.last_mut().expect("checked non-empty").1
-        } else {
-            buffers.push((tex, Vec::new()));
-            &mut buffers.last_mut().expect("just pushed").1
+        first_vertex: i32,
+    ) {
+        if let Some((last_tex, _, count)) = batches.last_mut() {
+            if *last_tex == tex {
+                *count += 6;
+                return;
+            }
         }
+        batches.push((tex, first_vertex, 6));
     }
 
     fn new(version: ShaderVersion) -> Result<Self, ShaderError> {
@@ -658,9 +665,13 @@ impl ImageRenderer {
             program,
             vao,
             vbo,
+            vbo_capacity: 0,
             textures: HashMap::new(),
             filter: GraphicsFilter::default(),
-            batch_buffers: Vec::new(),
+            has_under_text: false,
+            has_over_text: false,
+            vertices: Vec::new(),
+            batches: Vec::new(),
             needed_images: HashSet::new(),
             placement_order: Vec::new(),
         })
@@ -695,6 +706,8 @@ impl ImageRenderer {
             // 2. Identify all images visible this frame (both z passes share one upload set)
             // and evict textures that are no longer visible to keep VRAM bounded.
             self.needed_images.clear();
+            self.has_under_text = false;
+            self.has_over_text = false;
             for placement in graphics.placements() {
                 if let Some((vp_line, vp_col)) =
                     graphics.placement_viewport_origin(placement, display_offset, tiles)
@@ -707,11 +720,25 @@ impl ImageRenderer {
                         && right > 0
                     {
                         self.needed_images.insert(placement.image_id);
+                        if placement.z_index < 0 {
+                            self.has_under_text = true;
+                        } else {
+                            self.has_over_text = true;
+                        }
                     }
                 }
             }
             for tile in tiles {
                 self.needed_images.insert(tile.image_id);
+                let z_index =
+                    graphics.virtual_placement(tile.image_id, tile.placement_id).map_or(0, |v| {
+                        v.z_index
+                    });
+                if z_index < 0 {
+                    self.has_under_text = true;
+                } else {
+                    self.has_over_text = true;
+                }
             }
 
             self.textures.retain(|id, entry| {
@@ -832,9 +859,18 @@ impl ImageRenderer {
         tiles: &[PlaceholderTile],
         z_pass: ImageZPass,
     ) {
+        let pass_active = match z_pass {
+            ImageZPass::UnderText => self.has_under_text,
+            ImageZPass::OverText => self.has_over_text,
+        };
+        if !pass_active {
+            return;
+        }
+
         unsafe {
-            // 1. Clear batch buffers.
-            self.batch_buffers.clear();
+            // 1. Clear reused flat vertex buffer and batch ranges.
+            self.vertices.clear();
+            self.batches.clear();
 
             // 2. Batch direct placements (sorted by z so higher z quads draw
             // on top even across different textures).
@@ -905,8 +941,19 @@ impl ImageRenderer {
                 let u1 = (src_x + src_w) as f32 / img_w;
                 let v1 = (src_y + src_h) as f32 / img_h;
 
-                let buf = ImageRenderer::batch_buffer_for(&mut self.batch_buffers, entry.tex);
-                append_quad(buf, left_ndc, top_ndc, right_ndc, bottom_ndc, u0, v0, u1, v1);
+                let first_vertex = (self.vertices.len() / 4) as i32;
+                append_quad(
+                    &mut self.vertices,
+                    left_ndc,
+                    top_ndc,
+                    right_ndc,
+                    bottom_ndc,
+                    u0,
+                    v0,
+                    u1,
+                    v1,
+                );
+                Self::push_quad_batch(&mut self.batches, entry.tex, first_vertex);
             }
 
             // 3. Batch Unicode placeholder tiles (U=1) on their virtual placement's z pass.
@@ -942,11 +989,27 @@ impl ImageRenderer {
                 let top_ndc = 1.0 - (y / size_info.height()) * 2.0;
                 let bottom_ndc = 1.0 - ((y + h) / size_info.height()) * 2.0;
 
-                let buf = ImageRenderer::batch_buffer_for(&mut self.batch_buffers, entry.tex);
-                append_quad(buf, left_ndc, top_ndc, right_ndc, bottom_ndc, u0, v0, u1, v1);
+                let first_vertex = (self.vertices.len() / 4) as i32;
+                append_quad(
+                    &mut self.vertices,
+                    left_ndc,
+                    top_ndc,
+                    right_ndc,
+                    bottom_ndc,
+                    u0,
+                    v0,
+                    u1,
+                    v1,
+                );
+                Self::push_quad_batch(&mut self.batches, entry.tex, first_vertex);
             }
 
-            // 4. Execute batched draw: 1 glDrawArrays per unique texture!
+            if self.batches.is_empty() {
+                return;
+            }
+
+            // 4. Upload all vertices once per pass and draw each texture range.
+            #[cfg(debug_assertions)]
             while gl::GetError() != gl::NO_ERROR {}
             gl::UseProgram(self.program.id());
             gl::Enable(gl::BLEND);
@@ -954,19 +1017,27 @@ impl ImageRenderer {
             gl::BindVertexArray(self.vao);
             gl::BindBuffer(gl::ARRAY_BUFFER, self.vbo);
 
-            for (tex, vertices) in &self.batch_buffers {
-                if vertices.is_empty() {
-                    continue;
-                }
-                gl::BindTexture(gl::TEXTURE_2D, *tex);
+            let byte_len = self.vertices.len() * std::mem::size_of::<f32>();
+            if byte_len <= self.vbo_capacity {
+                gl::BufferSubData(
+                    gl::ARRAY_BUFFER,
+                    0,
+                    byte_len as isize,
+                    self.vertices.as_ptr().cast(),
+                );
+            } else {
                 gl::BufferData(
                     gl::ARRAY_BUFFER,
-                    (vertices.len() * std::mem::size_of::<f32>()) as isize,
-                    vertices.as_ptr().cast(),
+                    byte_len as isize,
+                    self.vertices.as_ptr().cast(),
                     gl::DYNAMIC_DRAW,
                 );
-                let vertex_count = (vertices.len() / 4) as i32;
-                gl::DrawArrays(gl::TRIANGLES, 0, vertex_count);
+                self.vbo_capacity = byte_len;
+            }
+
+            for &(tex, first, count) in &self.batches {
+                gl::BindTexture(gl::TEXTURE_2D, tex);
+                gl::DrawArrays(gl::TRIANGLES, first, count);
             }
 
             gl::BindBuffer(gl::ARRAY_BUFFER, 0);
